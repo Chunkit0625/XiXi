@@ -31,7 +31,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
                                      UIGestureRecognizerDelegate> {
     UIView *_card;
     UIView *_header;
-    UIView *_floatingButton;
+    UIButton *_floatingButton;
 
     UILabel *_titleLabel;
     UILabel *_statusLabel;
