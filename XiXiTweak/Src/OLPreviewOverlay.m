@@ -8,6 +8,7 @@
 #import "OLMaterialProcessor.h"
 #import "OLSettings.h"
 #import "OLCommon.h"
+#import <objc/runtime.h>
 
 @interface OLPreviewOverlay () {
     __weak AVCaptureVideoPreviewLayer *_previewLayer;
