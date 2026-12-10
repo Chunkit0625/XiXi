@@ -1,0 +1,9 @@
+Package: com.xixi.tweak
+Name: XiXi
+Version: 1.3.6-1
+Architecture: iphoneos-arm64
+Description: XiXi — material-live capture layer
+Maintainer: xixi
+Author: xixi
+Section: Tweaks
+Depends: mobilesubstrate

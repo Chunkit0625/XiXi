@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Filter</key>
+	<dict>
+		<key>Bundles</key>
+		<array>
+			<!-- 抖音 -->
+			<string>com.ss.iphone.ugc.Aweme</string>
+			<!-- TikTok 国际版 -->
+			<string>com.zhiliaoapp.musically</string>
+			<!-- 火山/极速版 -->
+			<string>com.ss.iphone.ugc.live</string>
+		</array>
+	</dict>
+</dict>
+</plist>
