@@ -1,0 +1,37 @@
+workflows:
+  xixi-build:
+    name: Build xixi.dylib
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        THEOS_DIR: $HOME/theos
+    scripts:
+      - name: 安装 Theos + iOS SDK
+        script: |
+          set -e
+          export THEOS=$THEOS_DIR
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/sdks"
+          mkdir -p "$THEOS/sdks"
+          cp -R "$HOME"/sdks/iPhoneOS*.sdk "$THEOS/sdks/" || true
+          ls "$THEOS/sdks"
+      - name: 编译
+        script: |
+          set -e
+          export THEOS=$THEOS_DIR
+          export PATH="$THEOS/bin:$PATH"
+          cd XiXiTweak
+          SDK=$(ls "$THEOS/sdks" | sort -V | tail -n1 | sed 's/^iPhoneOS//; s/\.sdk$//')
+          echo "SDK=$SDK"
+          if ! make clean all TARGET=iphone:clang:$SDK:15.0; then
+            make clean all TARGET=iphone:clang:$SDK:15.0 ARCHS=arm64
+          fi
+          mkdir -p "$CM_BUILD_DIR/out"
+          DL=".theos/obj/xixi.dylib"
+          [ -f "$DL" ] || DL=$(find .theos -name 'xixi.dylib' | head -n1)
+          cp "$DL" "$CM_BUILD_DIR/out/xixi.dylib"
+          otool -L "$CM_BUILD_DIR/out/xixi.dylib"
+          lipo -info "$CM_BUILD_DIR/out/xixi.dylib" || true
+    artifacts:
+      - out/*.dylib
