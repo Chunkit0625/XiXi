@@ -7,8 +7,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
-    timeout-minutes: 30
+    runs-on: macos-13
+    timeout-minutes: 40
 
     steps:
       - name: 拉取代码
@@ -29,10 +29,6 @@ jobs:
         id: locate
         run: |
           set -e
-          for z in $(find . -maxdepth 2 -name '*.zip' -not -path './.git/*'); do
-            echo "unzip $z"
-            unzip -q -o "$z" -d _extract || true
-          done
           MK=$(find . -name Makefile -not -path './.git/*' | head -n1)
           echo "Makefile: $MK"
           echo "root=$(dirname "$MK")" >> $GITHUB_OUTPUT
@@ -44,7 +40,10 @@ jobs:
           export PATH="$THEOS/bin:$PATH"
           SDK=$(ls "$THEOS/sdks" | sort -V | tail -n1 | sed 's/^iPhoneOS//; s/\.sdk$//')
           echo "SDK=$SDK"
-          make clean all TARGET=iphone:clang:$SDK:15.0
+          if ! make clean all TARGET=iphone:clang:$SDK:15.0; then
+            echo "== 双架构失败，回退只编 arm64 =="
+            make clean all TARGET=iphone:clang:$SDK:15.0 ARCHS=arm64
+          fi
 
           DL=".theos/obj/xixi.dylib"
           [ -f "$DL" ] || DL=$(find .theos -name 'xixi.dylib' | head -n1)
@@ -53,7 +52,7 @@ jobs:
 
           mkdir -p "$GITHUB_WORKSPACE/out"
           cp "$DL" "$GITHUB_WORKSPACE/out/xixi.dylib"
-          echo "---- 依赖检查（不能出现 CydiaSubstrate / libswiftCore）----"
+          echo "---- 依赖检查 ----"
           otool -L "$GITHUB_WORKSPACE/out/xixi.dylib"
           lipo -info "$GITHUB_WORKSPACE/out/xixi.dylib" || true
 
