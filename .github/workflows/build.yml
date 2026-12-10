@@ -1,0 +1,65 @@
+name: build-xixi
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Theos + iOS SDK
+        run: |
+          set -e
+          export THEOS=$HOME/theos
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          mkdir -p "$THEOS/sdks"
+          cp -R "$RUNNER_TEMP"/sdks/iPhoneOS*.sdk "$THEOS/sdks/" || true
+          ls "$THEOS/sdks"
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+
+      - name: 定位工程目录
+        id: locate
+        run: |
+          set -e
+          for z in $(find . -maxdepth 2 -name '*.zip' -not -path './.git/*'); do
+            echo "unzip $z"
+            unzip -q -o "$z" -d _extract || true
+          done
+          MK=$(find . -name Makefile -not -path './.git/*' | head -n1)
+          echo "Makefile: $MK"
+          echo "root=$(dirname "$MK")" >> $GITHUB_OUTPUT
+
+      - name: 编译
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: |
+          set -e
+          export PATH="$THEOS/bin:$PATH"
+          SDK=$(ls "$THEOS/sdks" | sort -V | tail -n1 | sed 's/^iPhoneOS//; s/\.sdk$//')
+          echo "SDK=$SDK"
+          make clean all TARGET=iphone:clang:$SDK:15.0
+
+          DL=".theos/obj/xixi.dylib"
+          [ -f "$DL" ] || DL=$(find .theos -name 'xixi.dylib' | head -n1)
+          [ -f "$DL" ] || DL=$(find .theos -name '*.dylib' -not -path '*/arm*' | head -n1)
+          echo "dylib: $DL"
+
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$DL" "$GITHUB_WORKSPACE/out/xixi.dylib"
+          echo "---- 依赖检查（不能出现 CydiaSubstrate / libswiftCore）----"
+          otool -L "$GITHUB_WORKSPACE/out/xixi.dylib"
+          lipo -info "$GITHUB_WORKSPACE/out/xixi.dylib" || true
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: xixi-dylib
+          path: out/
+          if-no-files-found: error
