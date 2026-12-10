@@ -9,6 +9,8 @@
 #import "OLPreviewOverlay.h"
 #import "OLSettings.h"
 #import "OLCommon.h"
+#import <objc/runtime.h>
+#import <objc/message.h>
 
 #pragma mark - CMSampleBuffer 构造
 
@@ -46,7 +48,8 @@ CMSampleBufferRef OLCreateVideoSampleBuffer(CVPixelBufferRef pb,
     timing.presentationTimeStamp = CMTIME_IS_VALID(pts) ? pts : kCMTimeZero;
     timing.decodeTimeStamp = kCMTimeInvalid;
     timing.duration = template ? CMSampleBufferGetDuration(template) : CMTimeMake(1, 30);
-    if (!CMTIME_IS_VALID(timing.duration) || CMTIME_IS_NEGATIVE(timing.duration) ||
+       if (!CMTIME_IS_VALID(timing.duration) ||
+        CMTimeCompare(timing.duration, kCMTimeZero) < 0 ||
         CMTimeCompare(timing.duration, kCMTimeZero) == 0) {
         timing.duration = CMTimeMake(1, 30);
     }
