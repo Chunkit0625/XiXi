@@ -35,72 +35,83 @@ static void OLCopySampleAttachments(CMSampleBufferRef from, CMSampleBufferRef to
     free(values);
 }
 
-// format description 缓存：只在 宽×高×像素格式 变化时重建。
-// 崩溃根因就是每帧新建 + CFRelease 造成的重复释放，这里彻底绕开。
-static CMVideoFormatDescriptionRef gOLCachedFormat = NULL;
-static size_t gOLCachedW = 0, gOLCachedH = 0;
-static OSType gOLCachedPF = 0;
+// format description 缓存（多槽位）
+// 关键：热路径里**不做任何 CFRetain / CFRelease**，只在第一次见到某个
+// 「宽×高×像素格式」组合时创建一次，之后永远复用，永不释放。
+//
+// 为什么必须多槽位：预览通路走素材尺寸（718x1280），采集通路走摄像头尺寸
+// （1080x1920），两者交替出现。单槽位缓存会每帧 release+create 一次，
+// 一旦 CMSampleBufferCreateReadyWithImageBuffer 失败就会连带释放 format，
+// 我们随后再释放 → 二次释放 → 崩溃栈里那个 CFRelease trap。
+#define OL_FMT_SLOTS 4
+
+typedef struct {
+    size_t w;
+    size_t h;
+    OSType pf;
+    CMVideoFormatDescriptionRef fmt;
+} OLFmtSlot;
+
+static OLFmtSlot gOLFmtSlots[OL_FMT_SLOTS];
+static int gOLFmtCount = 0;
 static NSLock *gOLFormatLock = nil;
-
-static CMVideoFormatDescriptionRef OLCreateCachedFormatForBuffer(CVPixelBufferRef pb) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ gOLFormatLock = [NSLock new]; });
-
-    const size_t w = CVPixelBufferGetWidth(pb);
-    const size_t h = CVPixelBufferGetHeight(pb);
-    const OSType pf = CVPixelBufferGetPixelFormatType(pb);
-
-    [gOLFormatLock lock];
-    if (!gOLCachedFormat || gOLCachedW != w || gOLCachedH != h || gOLCachedPF != pf) {
-        if (gOLCachedFormat) {
-            CFRelease(gOLCachedFormat);
-            gOLCachedFormat = NULL;
-        }
-        CMVideoFormatDescriptionRef fresh = NULL;
-        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fresh) == noErr && fresh) {
-            gOLCachedFormat = fresh;
-            gOLCachedW = w;
-            gOLCachedH = h;
-            gOLCachedPF = pf;
-            OLLog(@"format cache: %zux%zu pf=%u", w, h, (unsigned)pf);
-        }
-    }
-    // 交出一份 +1 引用，调用方负责释放；缓存本身继续持有原引用
-    CMVideoFormatDescriptionRef out = gOLCachedFormat ? (CMVideoFormatDescriptionRef)CFRetain(gOLCachedFormat) : NULL;
-    [gOLFormatLock unlock];
-    return out;
-}
 
 CMSampleBufferRef OLCreateVideoSampleBuffer(CVPixelBufferRef pb,
                                             CMSampleBufferRef template,
                                             CMTime pts) {
     if (!pb) return NULL;
 
-    // 只要拿不到/造不出合法的 format 就直接放弃（调用方会透传原始帧）
-    CMVideoFormatDescriptionRef format = OLCreateCachedFormatForBuffer(pb);
-    if (!format) return NULL;
-
-    CMSampleTimingInfo timing;
-    timing.presentationTimeStamp = CMTIME_IS_VALID(pts) ? pts : kCMTimeZero;
-    timing.decodeTimeStamp = kCMTimeInvalid;
-    timing.duration = template ? CMSampleBufferGetDuration(template) : CMTimeMake(1, 30);
-    if (!CMTIME_IS_VALID(timing.duration) ||
-        CMTimeCompare(timing.duration, kCMTimeZero) < 0 ||
-        CMTimeCompare(timing.duration, kCMTimeZero) == 0) {
-        timing.duration = CMTimeMake(1, 30);
-    }
-    if (template) {
-        CMTime dts = CMSampleBufferGetDecodeTimeStamp(template);
-        if (CMTIME_IS_VALID(dts)) timing.decodeTimeStamp = dts;
-    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gOLFormatLock = [NSLock new]; });
 
     CMSampleBufferRef sb = NULL;
-    OSStatus status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, format,
-                                                               &timing, &sb);
-    // 只释放我们自己 retain 的那一份，缓存里的引用不受影响
-    CFRelease(format);
-    if (status != noErr || !sb) return NULL;
+    [gOLFormatLock lock];
 
+    const size_t w = CVPixelBufferGetWidth(pb);
+    const size_t h = CVPixelBufferGetHeight(pb);
+    const OSType pf = CVPixelBufferGetPixelFormatType(pb);
+
+    CMVideoFormatDescriptionRef fmt = NULL;
+    for (int i = 0; i < gOLFmtCount; i++) {
+        if (gOLFmtSlots[i].w == w && gOLFmtSlots[i].h == h && gOLFmtSlots[i].pf == pf) {
+            fmt = gOLFmtSlots[i].fmt;
+            break;
+        }
+    }
+    if (!fmt && gOLFmtCount < OL_FMT_SLOTS) {
+        CMVideoFormatDescriptionRef fresh = NULL;
+        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fresh) == noErr && fresh) {
+            gOLFmtSlots[gOLFmtCount].w = w;
+            gOLFmtSlots[gOLFmtCount].h = h;
+            gOLFmtSlots[gOLFmtCount].pf = pf;
+            gOLFmtSlots[gOLFmtCount].fmt = fresh;
+            gOLFmtCount++;
+            fmt = fresh;
+            OLLog(@"format slot[%d]: %zux%zu pf=%u", gOLFmtCount - 1, w, h, (unsigned)pf);
+        }
+    }
+
+    if (fmt) {
+        CMSampleTimingInfo timing;
+        timing.presentationTimeStamp = CMTIME_IS_VALID(pts) ? pts : kCMTimeZero;
+        timing.decodeTimeStamp = kCMTimeInvalid;
+        timing.duration = template ? CMSampleBufferGetDuration(template) : CMTimeMake(1, 30);
+        if (!CMTIME_IS_VALID(timing.duration) ||
+            CMTimeCompare(timing.duration, kCMTimeZero) < 0 ||
+            CMTimeCompare(timing.duration, kCMTimeZero) == 0) {
+            timing.duration = CMTimeMake(1, 30);
+        }
+        if (template) {
+            CMTime dts = CMSampleBufferGetDecodeTimeStamp(template);
+            if (CMTIME_IS_VALID(dts)) timing.decodeTimeStamp = dts;
+        }
+        OSStatus status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb,
+                                                                   fmt, &timing, &sb);
+        if (status != noErr) sb = NULL;     // 失败就透传原始帧，不释放任何东西
+    }
+    [gOLFormatLock unlock];
+
+    if (!sb) return NULL;
     OLCopySampleAttachments(template, sb);
     return sb;
 }
