@@ -193,7 +193,13 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) return NO;
     if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) return NO;
-    BOOL ok = [[OLMaterialProcessor shared] renderIntoTarget:pb hostTime:CACurrentMediaTime()];
+    BOOL ok = NO;
+    @try {
+        ok = [[OLMaterialProcessor shared] renderIntoTarget:pb hostTime:CACurrentMediaTime()];
+    } @catch (NSException *e) {
+        OLLog(@"renderIntoTarget exception: %@", e.reason);
+        ok = NO;
+    }
     CVPixelBufferUnlockBaseAddress(pb, 0);
     return ok;
 }

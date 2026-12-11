@@ -1,0 +1,46 @@
+# Azure Pipelines 构建配置（公有项目免费，含 macOS 托管机）
+# 用法：
+#   1. https://dev.azure.com 用 GitHub 账号登录，建一个项目
+#   2. Pipelines → New pipeline → GitHub → 选 Chunkit0625/XiXi
+#   3. "Existing YAML file" → 选 azure-pipelines.yml → Run
+# 产物在本次运行的 Artifacts → xixi-dylib
+
+trigger: none
+pr: none
+
+pool:
+  vmImage: macOS-13
+
+steps:
+  - bash: |
+      set -e
+      export THEOS=$HOME/theos
+      git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+      git clone --depth 1 https://github.com/theos/sdks.git "$HOME/sdks"
+      mkdir -p "$THEOS/sdks"
+      cp -R "$HOME"/sdks/iPhoneOS*.sdk "$THEOS/sdks/" || true
+      ls "$THEOS/sdks"
+
+      export PATH="$THEOS/bin:$PATH"
+      cd XiXiTweak
+      SDK=$(ls "$THEOS/sdks" | sort -V | tail -n1 | sed 's/^iPhoneOS//; s/\.sdk$//')
+      echo "SDK=$SDK"
+      if ! make clean all TARGET=iphone:clang:$SDK:15.0; then
+        echo "== 回退只编 arm64 =="
+        make clean all TARGET=iphone:clang:$SDK:15.0 ARCHS=arm64
+      fi
+
+      mkdir -p "$(Build.ArtifactStagingDirectory)"
+      DL=".theos/obj/xixi.dylib"
+      [ -f "$DL" ] || DL=$(find .theos -name 'xixi.dylib' | head -n1)
+      [ -f "$DL" ] || DL=$(find .theos -name '*.dylib' -not -path '*/arm*' | head -n1)
+      cp "$DL" "$(Build.ArtifactStagingDirectory)/xixi.dylib"
+      echo "---- 依赖检查 ----"
+      otool -L "$(Build.ArtifactStagingDirectory)/xixi.dylib"
+      lipo -info "$(Build.ArtifactStagingDirectory)/xixi.dylib" || true
+    displayName: Build xixi.dylib
+
+  - task: PublishBuildArtifacts@1
+    inputs:
+      PathtoPublish: $(Build.ArtifactStagingDirectory)
+      ArtifactName: xixi-dylib

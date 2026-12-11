@@ -37,6 +37,11 @@ NS_ASSUME_NONNULL_BEGIN
 // 素材加载（相册 / 文件 App 的 URL 都已经过 OLImportVideoURL 拷到本地）
 - (void)loadVideoURL:(NSURL *)url completion:(void (^ _Nullable)(BOOL ok, NSString *info))completion;
 
+// 流素材：HLS（.m3u8）或任何 AVPlayer 能播的地址。
+// RTMP 请由源端转成 HLS（ffmpeg/SRS 一行命令），手机端零依赖。
+- (void)loadStreamURL:(NSURL *)url completion:(void (^ _Nullable)(BOOL ok, NSString *info))completion;
+@property (nonatomic, readonly, getter=isStreamMode) BOOL streamMode;
+
 // 直播开关：开始即起播素材、准备音频源；结束则停播、停音频、清帧缓存
 - (void)startLive:(void (^ _Nullable)(BOOL ok, NSString *info))completion;
 - (void)stopLive;

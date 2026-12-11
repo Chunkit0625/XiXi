@@ -27,6 +27,7 @@ xixi_FILES = Tweak.xm \
 	Src/OLSettings.m \
 	Src/OLMaterialProcessor.m \
 	Src/OLMaterialAudioSource.m \
+	Src/OLStreamLoader.m \
 	Src/OLCaptureBridge.m \
 	Src/OLPreviewOverlay.m \
 	Src/OLOverlayWindow.m \

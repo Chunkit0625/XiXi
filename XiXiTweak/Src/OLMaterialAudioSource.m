@@ -6,7 +6,7 @@
 #import "OLMaterialAudioSource.h"
 #import "OLCommon.h"
 
-static const NSInteger kOLMaxDecodeSeconds = 300;   // 常驻内存上限（5 分钟）
+static const NSInteger kOLMaxDecodeSeconds = 90;    // 常驻内存上限（90 秒，照顾 3GB 内存设备）
 
 // 一阶低通白噪，听感更接近设备底噪而不是纯白噪声
 static inline float OLNextNoise(uint32_t *seed, float *lp) {

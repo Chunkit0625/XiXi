@@ -8,6 +8,7 @@
 #import "OLMaterialAudioSource.h"
 #import "OLCaptureBridge.h"
 #import "OLPreviewOverlay.h"
+#import "OLStreamLoader.h"
 #import "OLCommon.h"
 
 #pragma mark - 工具
@@ -154,6 +155,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     id _endObserver;
     BOOL _live;
     BOOL _playing;
+    BOOL _streamMode;
     UIImage *_thumb;
     NSURL *_url;
 
@@ -313,11 +315,56 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     });
 }
 
-- (void)teardownPlayer {
-    if (_endObserver) [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
+- (BOOL)isStreamMode { return _streamMode; }
+
+// 流素材：HLS(.m3u8) 或任何 AVPlayer 能播的直链。
+// RTMP 由电脑端转 HLS（ffmpeg / SRS 一行命令），手机端零依赖、零额外体积。
+- (void)loadStreamURL:(NSURL *)url completion:(void (^)(BOOL, NSString *))completion {
+    void (^finish)(BOOL, NSString *) = ^(BOOL ok, NSString *info) {
+        if (completion) OLDispatchMain(^{ completion(ok, info); });
+    };
+    if (!url || url.absoluteString.length == 0) { finish(NO, @"地址为空"); return; }
+
+    [self teardownPlayer];
+    _streamMode = YES;
+    _url = url;
+
+    AVURLAsset *streamAsset = [[OLStreamLoader shared] assetWithURL:url];
+    AVPlayerItem *item = streamAsset ? [AVPlayerItem playerItemWithAsset:streamAsset]
+                                     : [AVPlayerItem playerItemWithURL:url];
+    item.audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmSpectral;
+    _item = item;
+
+    _player = [AVPlayer playerWithPlayerItem:item];
+    _player.muted = YES;
+    _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+    if (@available(iOS 10.0, *)) {
+        _player.automaticallyWaitsToMinimizeStalling = NO;
+        [_player playImmediatelyAtRate:1.0f];
+    } else {
+        _player.rate = 1.0f;
+    }
+    _playing = YES;
+
+    NSDictionary *settings = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    _output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:settings];
+    [_item addOutput:_output];
+
+    // 直播流没有音轨可替换，音频链路直接关掉，省内存
+    [[OLMaterialAudioSource shared] reset];
+
+    OLLog(@"stream loaded: %@", url.absoluteString);
+    finish(YES, @"流已连接");
+}
+
+- (void)teardownPlayer {    if (_endObserver) [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
     _endObserver = nil;
     [_player pause];
     _playing = NO;
+    _streamMode = NO;
     _player = nil;
     _item = nil;
     _output = nil;

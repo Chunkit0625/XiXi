@@ -9,11 +9,22 @@
 
 | 东西 | 说明 |
 |---|---|
-| 砸壳 TikTok IPA | App Store 原包改不了二进制，必须是脱壳包 |
+| 砸壳 TikTok IPA | App Store 原包改不了二进制，必须是脱壳包（用 `tools/check_decrypted.py` 一秒判定） |
 | 签名工具 | 全能签（Esign）/ 轻松签 / Sideloadly 任一 |
 | iPhone | 能装企业/个人签名的设备 |
 
 `.dylib` 用下面的 A 方案（GitHub 云编译）最省事，全程不用 Mac。
+
+### 怎么确认 IPA 已经砸壳
+
+```bash
+python tools/check_decrypted.py 抖音.ipa
+# [OK] 已砸壳（cryptid=0）  → 可以注入
+# [X]  仍是加密包（cryptid=1）→ 注入后必定闪退，先换包
+```
+
+原理：App Store 包的 `__TEXT` 段带 FairPlay 加密（`LC_ENCRYPTION_INFO_64` 里 `cryptid=1`），
+注入 dylib 会改写 Mach-O 的加载命令，重签后系统无法解密这段，启动即崩。
 
 ---
 

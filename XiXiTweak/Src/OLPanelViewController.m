@@ -547,6 +547,16 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     pickRow.distribution = UIStackViewDistributionFillEqually;
     [_stack addArrangedSubview:pickRow];
 
+    // 流地址：手机端拉 HLS（RTMP 请在电脑端转 HLS，或 USB 隧道转发过来）
+    [_stack addArrangedSubview:[self button:@"流地址（RTMP→HLS）" color:OLRowBG() action:^{
+        [self promptStreamURL];
+    }]];
+
+    // 还原（对齐参考面板里的「还原」）
+    [_stack addArrangedSubview:[self button:@"还原画面参数" color:OLRowBG() action:^{
+        [self resetLookSettings];
+    }]];
+
     [_stack addArrangedSubview:[self divider]];
 
     // 播放控制 + 实时进度
@@ -806,7 +816,11 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 
     // 素材页
     if (_videoNameLabel) {
-        _videoNameLabel.text = proc.videoURL.lastPathComponent ?: @"未选择视频";
+        if (proc.isStreamMode && proc.videoURL) {
+            _videoNameLabel.text = [NSString stringWithFormat:@"流: %@", proc.videoURL.absoluteString];
+        } else {
+            _videoNameLabel.text = proc.videoURL.lastPathComponent ?: @"未选择视频";
+        }
     }
     if (_videoMetaLabel) {
         CMTime dur = proc.duration;
@@ -857,6 +871,55 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 }
 
 #pragma mark - 素材选择
+
+// 网络拉流：手机端拉 HLS（电脑端把 RTMP 转 HLS，或 USB 隧道转发过来）
+- (void)promptStreamURL {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"网络拉流"
+                         message:@"填 HLS 地址（.m3u8）。电脑端一行命令即可把 RTMP 转 HLS：\nffmpeg -i rtmp://... -f hls -hls_time 1 out.m3u8"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"http://192.168.1.10:8080/live/x.m3u8";
+        tf.keyboardType = UIKeyboardTypeURL;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"连接" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        NSString *text = alert.textFields.firstObject.text;
+        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSURL *url = text.length ? [NSURL URLWithString:text] : nil;
+        if (!url) { [weakSelf toast:@"地址无效"]; return; }
+        [[OLMaterialProcessor shared] loadStreamURL:url completion:^(BOOL ok, NSString *info) {
+            if (!ok) [weakSelf toast:info ?: @"连接失败"];
+            [weakSelf refreshDynamic];
+        }];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// 还原：把画面相关参数复位（不动素材本身）
+- (void)resetLookSettings {
+    OLSettings *st = [OLSettings shared];
+    st.mirrored = YES;
+    st.rotation = 0;
+    st.materialRatio = 1.0f;
+    st.jitterStrength = 0.25f;
+    st.playbackRate = 1.0f;
+    st.randomBlur = NO;
+    st.lightDrift = NO;
+    st.deWeight = NO;
+    st.frameJitter = NO;
+    st.lensDust = NO;
+    st.audioNoise = NO;
+    st.disturbanceStrength = 0.55f;
+    st.audioDelayMs = 40;
+    [[OLMaterialProcessor shared] applySettingsChange];
+    [self refreshDynamic];
+    [self toast:@"画面参数已还原"];
+}
 
 - (void)presentPhotoPicker {
     PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
