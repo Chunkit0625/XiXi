@@ -12,6 +12,18 @@
 
 #pragma mark - 工具
 
+// 直通模式开关：3.5GB 以下设备（iPhone X / 8 这类）自动启用。
+// 故意不依赖 OLSettings 的新属性，避免头文件版本不一致导致编译失败。
+static BOOL OLDirectPassEnabled(void) {
+    static BOOL enabled = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned long long mem = [NSProcessInfo processInfo].physicalMemory;
+        enabled = (mem > 0 && mem <= (3ULL * 1024ULL * 1024ULL * 1024ULL + (512ULL * 1024ULL * 1024ULL)));
+    });
+    return enabled;
+}
+
 // 按需创建 / 复用 CVPixelBufferPool（宽高或格式变化时重建）
 static CVPixelBufferRef OLDequeuePixelBuffer(CVPixelBufferPoolRef *poolPtr,
                                              size_t *poolW, size_t *poolH, OSType *poolFmt,
@@ -472,7 +484,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
         }
 
         // ---- 直通模式：尺寸对上就原样顶上，一帧都不渲染 ----
-        if (st.directMode) {
+        if (OLDirectPassEnabled()) {
             const size_t vw = CVPixelBufferGetWidth(videoPB);
             const size_t vh = CVPixelBufferGetHeight(videoPB);
             const size_t cw = cameraBuffer ? CVPixelBufferGetWidth(cameraBuffer) : vw;
