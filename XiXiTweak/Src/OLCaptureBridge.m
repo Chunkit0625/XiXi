@@ -124,32 +124,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 @property (nonatomic, assign) NSInteger kind;   // 0 = 视频, 1 = 音频
 @end
 
-@implementation OLCaptureProxy {
-    // 最近交出去的 3 块 buffer：TikTok 是异步消费的，不能一交出去就释放
-    CMSampleBufferRef _parked[3];
-    int _parkedIdx;
-}
-
-- (void)dealloc {
-    for (int i = 0; i < 3; i++) {
-        if (_parked[i]) { CFRelease(_parked[i]); _parked[i] = NULL; }
-    }
-}
-
-- (void)retireOldestIfNeeded {
-    CMSampleBufferRef old = _parked[_parkedIdx];
-    if (old) {
-        CFRelease(old);
-        _parked[_parkedIdx] = NULL;
-    }
-}
-
-- (void)parkReplacement:(CMSampleBufferRef)sb {
-    if (!sb) return;
-    _parked[_parkedIdx] = (CMSampleBufferRef)CFRetain(sb);   // 3 帧后再由 retire 释放
-    _parkedIdx = (_parkedIdx + 1) % 3;
-    CFRelease(sb);                                           // 丢掉我们创建时的那份引用
-}
+@implementation OLCaptureProxy
 
 - (CMSampleBufferRef)replacementForBuffer:(CMSampleBufferRef)sampleBuffer {
     OLSettings *st = [OLSettings shared];
@@ -206,9 +181,6 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     id target = self.target;
     if (!target) return;
 
-    // 先回收 3 帧之前交出去的那块，保证字节飞（VESDK 异步消费）时内存还在
-    [self retireOldestIfNeeded];
-
     CMSampleBufferRef replacement = [self replacementForBuffer:sampleBuffer];
     if (replacement) {
         if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
@@ -216,7 +188,13 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                                                              didOutputSampleBuffer:replacement
                                                                     fromConnection:connection];
         }
-        [self parkReplacement:replacement];   // 延迟 3 帧再释放，不再立即 CFRelease
+        // 实测：TikTok 的 VESDK 会自己释放我们交出去的 buffer（它按"接管"处理）。
+        // 我们再 retain / park / CFRelease 都会造成二次释放，直接 SIGTRAP。
+        // 视频链路：交出去之后彻底不碰。
+        // 音频链路：保持我们自己的所有权语义（那条链没有接管行为）。
+        if (self.kind == 1) {
+            CFRelease(replacement);
+        }
         return;
     }
     if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
