@@ -28,7 +28,7 @@ static CVPixelBufferRef OLDequeuePixelBuffer(CVPixelBufferPoolRef *poolPtr,
             (id)kCVPixelBufferHeightKey: @(h),
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
             (id)kCVPixelBufferBytesPerRowAlignmentKey: @64,
-            (id)kCVPixelBufferPoolMinimumBufferCountKey: @6,
+            (id)kCVPixelBufferPoolMinimumBufferCountKey: @3,
         };
         if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL,
                                     (__bridge CFDictionaryRef)attrs, poolPtr) != kCVReturnSuccess) {

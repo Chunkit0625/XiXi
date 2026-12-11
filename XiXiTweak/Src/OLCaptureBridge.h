@@ -40,6 +40,11 @@ FOUNDATION_EXPORT CMSampleBufferRef _Nullable OLCreateVideoSampleBuffer(CVPixelB
 // 按 delegate 复用代理对象，避免反复 set 时套娃
 - (id _Nullable)proxyForDelegate:(id _Nullable)delegate kind:(NSInteger)kind;
 
+// 连续造帧失败时的自保护：暂停替换 3 秒，只透传原始帧
+- (BOOL)replacementPaused;
+- (void)noteReplacementFailure;
+- (void)noteReplacementSuccess;
+
 @end
 
 NS_ASSUME_NONNULL_END

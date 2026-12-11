@@ -9,6 +9,7 @@
 #import "OLPreviewOverlay.h"
 #import "OLSettings.h"
 #import "OLCommon.h"
+
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -34,21 +35,56 @@ static void OLCopySampleAttachments(CMSampleBufferRef from, CMSampleBufferRef to
     free(values);
 }
 
+// format description 缓存：只在 宽×高×像素格式 变化时重建。
+// 崩溃根因就是每帧新建 + CFRelease 造成的重复释放，这里彻底绕开。
+static CMVideoFormatDescriptionRef gOLCachedFormat = NULL;
+static size_t gOLCachedW = 0, gOLCachedH = 0;
+static OSType gOLCachedPF = 0;
+static NSLock *gOLFormatLock = nil;
+
+static CMVideoFormatDescriptionRef OLCreateCachedFormatForBuffer(CVPixelBufferRef pb) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gOLFormatLock = [NSLock new]; });
+
+    const size_t w = CVPixelBufferGetWidth(pb);
+    const size_t h = CVPixelBufferGetHeight(pb);
+    const OSType pf = CVPixelBufferGetPixelFormatType(pb);
+
+    [gOLFormatLock lock];
+    if (!gOLCachedFormat || gOLCachedW != w || gOLCachedH != h || gOLCachedPF != pf) {
+        if (gOLCachedFormat) {
+            CFRelease(gOLCachedFormat);
+            gOLCachedFormat = NULL;
+        }
+        CMVideoFormatDescriptionRef fresh = NULL;
+        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fresh) == noErr && fresh) {
+            gOLCachedFormat = fresh;
+            gOLCachedW = w;
+            gOLCachedH = h;
+            gOLCachedPF = pf;
+            OLLog(@"format cache: %zux%zu pf=%u", w, h, (unsigned)pf);
+        }
+    }
+    // 交出一份 +1 引用，调用方负责释放；缓存本身继续持有原引用
+    CMVideoFormatDescriptionRef out = gOLCachedFormat ? (CMVideoFormatDescriptionRef)CFRetain(gOLCachedFormat) : NULL;
+    [gOLFormatLock unlock];
+    return out;
+}
+
 CMSampleBufferRef OLCreateVideoSampleBuffer(CVPixelBufferRef pb,
                                             CMSampleBufferRef template,
                                             CMTime pts) {
     if (!pb) return NULL;
 
-    CMVideoFormatDescriptionRef format = NULL;
-    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &format) != noErr || !format) {
-        return NULL;
-    }
+    // 只要拿不到/造不出合法的 format 就直接放弃（调用方会透传原始帧）
+    CMVideoFormatDescriptionRef format = OLCreateCachedFormatForBuffer(pb);
+    if (!format) return NULL;
 
     CMSampleTimingInfo timing;
     timing.presentationTimeStamp = CMTIME_IS_VALID(pts) ? pts : kCMTimeZero;
     timing.decodeTimeStamp = kCMTimeInvalid;
     timing.duration = template ? CMSampleBufferGetDuration(template) : CMTimeMake(1, 30);
-       if (!CMTIME_IS_VALID(timing.duration) ||
+    if (!CMTIME_IS_VALID(timing.duration) ||
         CMTimeCompare(timing.duration, kCMTimeZero) < 0 ||
         CMTimeCompare(timing.duration, kCMTimeZero) == 0) {
         timing.duration = CMTimeMake(1, 30);
@@ -61,6 +97,7 @@ CMSampleBufferRef OLCreateVideoSampleBuffer(CVPixelBufferRef pb,
     CMSampleBufferRef sb = NULL;
     OSStatus status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, format,
                                                                &timing, &sb);
+    // 只释放我们自己 retain 的那一份，缓存里的引用不受影响
     CFRelease(format);
     if (status != noErr || !sb) return NULL;
 
@@ -93,8 +130,12 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     OLSettings *st = [OLSettings shared];
     if (self.kind == 0) {
         if (!st.videoEnabled) return NULL;
+        if ([[OLCaptureBridge shared] replacementPaused]) return NULL;
 
         CVPixelBufferRef camera = CMSampleBufferGetImageBuffer(sampleBuffer);
+        // 拿不到真机像素（预热阶段/格式异常）就透传，绝不拿素材尺寸硬顶
+        if (!camera) return NULL;
+
         CMTime pts = kCMTimeInvalid;
         CVPixelBufferRef processed = [[OLMaterialProcessor shared]
                                       copyProcessedFrameAtHostTime:CACurrentMediaTime()
@@ -105,6 +146,11 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         if (!CMTIME_IS_VALID(pts)) pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
         CMSampleBufferRef out = OLCreateVideoSampleBuffer(processed, sampleBuffer, pts);
         CFRelease(processed);
+        if (out) {
+            [[OLCaptureBridge shared] noteReplacementSuccess];
+        } else {
+            [[OLCaptureBridge shared] noteReplacementFailure];
+        }
         return out;
     }
 
@@ -169,6 +215,8 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     BOOL _installed;
     OSType _pixelFormat;
     NSMutableDictionary<NSString *, OLCaptureProxy *> *_proxies;
+    NSInteger _failCount;
+    CFAbsoluteTime _pauseUntil;
 }
 @end
 
@@ -194,6 +242,29 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     if (format != 0 && format != _pixelFormat) {
         _pixelFormat = format;
         OLLog(@"capture pixel format -> %u", (unsigned)format);
+    }
+}
+
+- (BOOL)replacementPaused {
+    @synchronized (self) {
+        return CFAbsoluteTimeGetCurrent() < _pauseUntil;
+    }
+}
+
+- (void)noteReplacementFailure {
+    @synchronized (self) {
+        _failCount++;
+        if (_failCount >= 3) {
+            _pauseUntil = CFAbsoluteTimeGetCurrent() + 3.0;
+            _failCount = 0;
+            OLLog(@"replacement paused 3s (3 consecutive failures)");
+        }
+    }
+}
+
+- (void)noteReplacementSuccess {
+    @synchronized (self) {
+        _failCount = 0;
     }
 }
 

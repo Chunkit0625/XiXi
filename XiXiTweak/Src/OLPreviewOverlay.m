@@ -8,6 +8,7 @@
 #import "OLMaterialProcessor.h"
 #import "OLSettings.h"
 #import "OLCommon.h"
+
 #import <objc/runtime.h>
 
 @interface OLPreviewOverlay () {
@@ -93,6 +94,14 @@
         self->_displayLayer.frame = layer.bounds;
         self->_displayLayer.hidden = !cover;
 
+        // 只有真要覆盖真机时才让 display link 跑，其余时间彻底停掉
+        // （否则 30fps 常驻会被系统记成 excessive wakeups）
+        if (cover) {
+            [self startLink];
+        } else {
+            [self stopLink];
+        }
+
         AVCaptureConnection *connection = layer.connection;
         if (cover) {
             if (connection.isEnabled) {
@@ -108,10 +117,16 @@
 
 - (void)tick {
     AVCaptureVideoPreviewLayer *layer = _previewLayer;
-    if (!layer || !_displayLayer) return;
+    if (!layer || !_displayLayer) {
+        [self stopLink];
+        return;
+    }
 
+    if (![self wantsCover]) {
+        [self stopLink];          // 状态变了就退出，不再空转
+        return;
+    }
     _displayLayer.frame = layer.bounds;
-    if (![self wantsCover]) return;
 
     CMTime pts = kCMTimeInvalid;
     CVPixelBufferRef buffer = [[OLMaterialProcessor shared] copyProcessedFrameAtHostTime:CACurrentMediaTime()
