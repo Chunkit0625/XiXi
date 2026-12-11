@@ -164,10 +164,11 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         // 时间戳一律沿用 TikTok 这一帧的 PTS：
         // 我们复用上一帧时 PTS 不会重复/倒退，编码器不会因为时序错乱报错
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        CMTime unusedPTS = kCMTimeInvalid;   // 头文件声明为非空，这里给个占位避免 -Wnonnull
         CVPixelBufferRef processed = [[OLMaterialProcessor shared]
                                       copyProcessedFrameAtHostTime:CACurrentMediaTime()
                                                       cameraBuffer:camera
-                                                            outPTS:NULL];
+                                                            outPTS:&unusedPTS];
         if (!processed) return NULL;
 
         CMSampleBufferRef out = OLCreateVideoSampleBuffer(processed, sampleBuffer, pts);
