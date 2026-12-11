@@ -1,3 +1,4 @@
+# XiXi / xixi.dylib — Codemagic 构建配置
 workflows:
   xixi-build:
     name: Build xixi.dylib
@@ -7,30 +8,42 @@ workflows:
       vars:
         THEOS_DIR: $HOME/theos
     scripts:
-      - name: 安装 Theos + iOS SDK
+      - name: 环境准备
         script: |
           set -e
           export THEOS=$THEOS_DIR
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
           git clone --depth 1 https://github.com/theos/sdks.git "$HOME/sdks"
           mkdir -p "$THEOS/sdks"
-          cp -R "$HOME"/sdks/iPhoneOS*.sdk "$THEOS/sdks/" || true
-          ls "$THEOS/sdks"
+          cp -R "$HOME"/sdks/iPhoneOS*.sdk "$THEOS/sdks/" 2>/dev/null || true
+          echo "== SDK =="; ls -1 "$THEOS/sdks" || true
+
+          echo "== 准备 ldid =="
+          brew install ldid >/dev/null 2>&1 || true
+          if ! command -v ldid >/dev/null 2>&1; then
+            printf '%s\n' '#!/bin/bash' 'last=""; for a in "$@"; do last="$a"; done' 'exec /usr/bin/codesign -f -s - "$last"' > "$THEOS/bin/ldid"
+            chmod +x "$THEOS/bin/ldid"
+            echo "使用 codesign 垫片"
+          else
+            ln -sf "$(command -v ldid)" "$THEOS/bin/ldid"
+            echo "使用 brew ldid"
+          fi
+          ls -l "$THEOS/bin/ldid"
       - name: 编译
         script: |
           set -e
           export THEOS=$THEOS_DIR
-          export PATH="$THEOS/bin:$PATH"
+          export PATH="$THEOS/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          command -v ldid || echo "NO LDID"
           cd XiXiTweak
           SDK=$(ls "$THEOS/sdks" | sort -V | tail -n1 | sed 's/^iPhoneOS//; s/\.sdk$//')
           echo "SDK=$SDK"
-          if ! make clean all TARGET=iphone:clang:$SDK:15.0; then
-            make clean all TARGET=iphone:clang:$SDK:15.0 ARCHS=arm64
-          fi
+          make clean all TARGET=iphone:clang:$SDK:15.0 || make clean all TARGET=iphone:clang:$SDK:15.0 ARCHS=arm64
           mkdir -p "$CM_BUILD_DIR/out"
           DL=".theos/obj/xixi.dylib"
           [ -f "$DL" ] || DL=$(find .theos -name 'xixi.dylib' | head -n1)
           cp "$DL" "$CM_BUILD_DIR/out/xixi.dylib"
+          echo "---- 依赖检查 ----"
           otool -L "$CM_BUILD_DIR/out/xixi.dylib"
           lipo -info "$CM_BUILD_DIR/out/xixi.dylib" || true
     artifacts:
