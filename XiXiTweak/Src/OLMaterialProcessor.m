@@ -28,7 +28,7 @@ static CVPixelBufferRef OLDequeuePixelBuffer(CVPixelBufferPoolRef *poolPtr,
             (id)kCVPixelBufferHeightKey: @(h),
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
             (id)kCVPixelBufferBytesPerRowAlignmentKey: @64,
-            (id)kCVPixelBufferPoolMinimumBufferCountKey: @3,
+            (id)kCVPixelBufferPoolMinimumBufferCountKey: @2,
         };
         if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL,
                                     (__bridge CFDictionaryRef)attrs, poolPtr) != kCVReturnSuccess) {
@@ -149,6 +149,11 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     NSUInteger _fpsCounter;
     double _fpsWindowStart;
     double _fps;
+
+    // 直通模式：把播放器输出对齐到摄像头尺寸，命中后零渲染
+    size_t _targetW, _targetH;
+    OSType _targetFmt;
+    BOOL _loggedDirectHit;
 }
 @end
 
@@ -250,9 +255,14 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     if (@available(iOS 10.0, *)) {
         _player.automaticallyWaitsToMinimizeStalling = NO;
     }
+    if (@available(iOS 11.0, *)) {
+        // 解码分辨率封顶 720p：3GB 设备上解码缓冲直接少一半
+        item.preferredMaximumResolution = CGSizeMake(1280, 720);
+    }
 
+    // 直接要 NV12（420f）：解码器不用转 BGRA，每帧省 5MB 内存和一次色彩转换
     NSDictionary *settings = @{
-        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
     };
     _output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:settings];
@@ -366,6 +376,8 @@ static CIImage *OLCreateDustImage(CGFloat size) {
         if (@available(iOS 10.0, *)) [_player playImmediatelyAtRate:st.playbackRate];
         else _player.rate = st.playbackRate;
     }
+    // 声音替换/音频噪声开关变化时，按需加载或释放整条音轨（省内存）
+    [self syncAudioSource];
     [[OLPreviewOverlay shared] refresh];
 }
 
@@ -378,10 +390,22 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     if (!_output) { finish(NO, @"请先在「素材」页选择视频"); return; }
     _live = YES;
     [self play];
-    [[OLMaterialAudioSource shared] loadURL:_url];
+    // 只有真要接管音频时才解码音轨（否则白占 30MB+，3GB 设备扛不住）
+    [self syncAudioSource];
     [[OLPreviewOverlay shared] refresh];
     finish(YES, @"已开始");
     OLLog(@"live start");
+}
+
+// 按开关状态决定是否把素材音轨解码进内存
+- (void)syncAudioSource {
+    OLSettings *st = [OLSettings shared];
+    BOOL need = (st.replaceAudio || st.audioNoise) && st.audioEnabled && _url != nil;
+    if (need) {
+        [[OLMaterialAudioSource shared] loadURL:_url];
+    } else {
+        [[OLMaterialAudioSource shared] reset];
+    }
 }
 
 - (void)stopLive {
@@ -412,6 +436,18 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     if (!_live || !st.videoEnabled || !_output || !_player) return NULL;
 
     @synchronized (self) {
+        // 预览层和采集回调会同时要帧：同一帧（30ms 内）只渲染一次，直接复用
+        if (!cameraBuffer && _lastOutput && (hostTime - _lastOutputHostTime) < 0.030) {
+            if (outPTS) *outPTS = _lastPTS;
+            return (CVPixelBufferRef)CFRetain(_lastOutput);
+        }
+
+        // 处理帧率封顶 24fps：多出来的采集帧直接复用上一帧，省 CPU 和内存抖动
+        if (cameraBuffer && _lastOutput && (hostTime - _lastOutputHostTime) < (1.0 / 24.0)) {
+            if (outPTS) *outPTS = _lastPTS;
+            return (CVPixelBufferRef)CFRetain(_lastOutput);
+        }
+
         // 重复帧（frameJitter）：把上一帧原样再顶一次
         if (st.frameJitter && _lastOutput && _holdFrames > 0) {
             _holdFrames--;
@@ -433,6 +469,26 @@ static CIImage *OLCreateDustImage(CGFloat size) {
                 return (CVPixelBufferRef)CFRetain(_lastOutput);
             }
             return NULL;
+        }
+
+        // ---- 直通模式：尺寸对上就原样顶上，一帧都不渲染 ----
+        if (st.directMode) {
+            const size_t vw = CVPixelBufferGetWidth(videoPB);
+            const size_t vh = CVPixelBufferGetHeight(videoPB);
+            const size_t cw = cameraBuffer ? CVPixelBufferGetWidth(cameraBuffer) : vw;
+            const size_t ch = cameraBuffer ? CVPixelBufferGetHeight(cameraBuffer) : vh;
+            if (cw == vw && ch == vh) {
+                if (!_loggedDirectHit) {
+                    _loggedDirectHit = YES;
+                    OLLog(@"direct pass-through hit: %zux%zu", vw, vh);
+                }
+                _renderedTotal++;
+                if (_lastOutput) CFRelease(_lastOutput);
+                _lastOutput = (CVPixelBufferRef)CFRetain(videoPB);
+                _lastPTS = itemTime;
+                _lastOutputHostTime = hostTime;
+                return videoPB;      // videoPB 本身就是 +1，直接交出去
+            }
         }
 
         OSType fmt = cameraBuffer ? CVPixelBufferGetPixelFormatType(cameraBuffer)

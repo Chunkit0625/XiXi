@@ -124,7 +124,32 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 @property (nonatomic, assign) NSInteger kind;   // 0 = 视频, 1 = 音频
 @end
 
-@implementation OLCaptureProxy
+@implementation OLCaptureProxy {
+    // 最近交出去的 3 块 buffer：TikTok 是异步消费的，不能一交出去就释放
+    CMSampleBufferRef _parked[3];
+    int _parkedIdx;
+}
+
+- (void)dealloc {
+    for (int i = 0; i < 3; i++) {
+        if (_parked[i]) { CFRelease(_parked[i]); _parked[i] = NULL; }
+    }
+}
+
+- (void)retireOldestIfNeeded {
+    CMSampleBufferRef old = _parked[_parkedIdx];
+    if (old) {
+        CFRelease(old);
+        _parked[_parkedIdx] = NULL;
+    }
+}
+
+- (void)parkReplacement:(CMSampleBufferRef)sb {
+    if (!sb) return;
+    _parked[_parkedIdx] = (CMSampleBufferRef)CFRetain(sb);   // 3 帧后再由 retire 释放
+    _parkedIdx = (_parkedIdx + 1) % 3;
+    CFRelease(sb);                                           // 丢掉我们创建时的那份引用
+}
 
 - (CMSampleBufferRef)replacementForBuffer:(CMSampleBufferRef)sampleBuffer {
     OLSettings *st = [OLSettings shared];
@@ -136,14 +161,15 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         // 拿不到真机像素（预热阶段/格式异常）就透传，绝不拿素材尺寸硬顶
         if (!camera) return NULL;
 
-        CMTime pts = kCMTimeInvalid;
+        // 时间戳一律沿用 TikTok 这一帧的 PTS：
+        // 我们复用上一帧时 PTS 不会重复/倒退，编码器不会因为时序错乱报错
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
         CVPixelBufferRef processed = [[OLMaterialProcessor shared]
                                       copyProcessedFrameAtHostTime:CACurrentMediaTime()
                                                       cameraBuffer:camera
-                                                            outPTS:&pts];
+                                                            outPTS:NULL];
         if (!processed) return NULL;
 
-        if (!CMTIME_IS_VALID(pts)) pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
         CMSampleBufferRef out = OLCreateVideoSampleBuffer(processed, sampleBuffer, pts);
         CFRelease(processed);
         if (out) {
@@ -179,6 +205,9 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     id target = self.target;
     if (!target) return;
 
+    // 先回收 3 帧之前交出去的那块，保证字节飞（VESDK 异步消费）时内存还在
+    [self retireOldestIfNeeded];
+
     CMSampleBufferRef replacement = [self replacementForBuffer:sampleBuffer];
     if (replacement) {
         if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
@@ -186,7 +215,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                                                              didOutputSampleBuffer:replacement
                                                                     fromConnection:connection];
         }
-        CFRelease(replacement);
+        [self parkReplacement:replacement];   // 延迟 3 帧再释放，不再立即 CFRelease
         return;
     }
     if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
