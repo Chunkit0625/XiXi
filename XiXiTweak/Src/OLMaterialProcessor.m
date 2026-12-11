@@ -553,9 +553,63 @@ static CIImage *OLCreateDustImage(CGFloat size) {
                           width:(size_t)tw
                          height:(size_t)th
                          format:(OSType)fmt {
+    const CGRect canvas = CGRectMake(0, 0, (CGFloat)tw, (CGFloat)th);
+    CIImage *img = [self buildImageFromVideo:videoPB camera:cameraPB canvas:canvas];
+
+    CVPixelBufferRef out = OLDequeuePixelBuffer(&_pool, &_poolW, &_poolH, &_poolFmt, tw, th, fmt);
+    if (!out) return NULL;
+    [_ci render:img toCVPixelBuffer:out bounds:canvas colorSpace:_colorSpace];
+    return out;
+}
+
+// 直接渲染进调用方给的像素缓冲（摄像头那一帧），不新建任何对象
+- (BOOL)renderIntoTarget:(CVPixelBufferRef)target hostTime:(CFTimeInterval)hostTime {
+    OLSettings *st = [OLSettings shared];
+    if (!_live || !st.videoEnabled || !_output || !_player) return NO;
+    if (!target) return NO;
+
+    @synchronized (self) {
+        CMTime itemTime = [_output itemTimeForHostTime:hostTime];
+        CVPixelBufferRef videoPB = NULL;
+        if ([_output hasNewPixelBufferForItemTime:itemTime]) {
+            videoPB = [_output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
+        }
+        if (!videoPB) {
+            if (_lastOutput && (hostTime - _lastOutputHostTime) < 0.25) {
+                // 没有新帧：把上一帧再画一次，保持画面不闪
+                CGRect canvas = CGRectMake(0, 0, CVPixelBufferGetWidth(target), CVPixelBufferGetHeight(target));
+                CIImage *img = [self buildImageFromVideo:_lastOutput camera:NULL canvas:canvas];
+                [_ci render:img toCVPixelBuffer:target bounds:canvas colorSpace:_colorSpace];
+                return YES;
+            }
+            return NO;
+        }
+
+        const CGRect canvas = CGRectMake(0, 0, CVPixelBufferGetWidth(target), CVPixelBufferGetHeight(target));
+        // camera 传 NULL：目标就是摄像头缓冲本身，拿它当背景混合没有意义
+        CIImage *img = [self buildImageFromVideo:videoPB camera:NULL canvas:canvas];
+        [_ci render:img toCVPixelBuffer:target bounds:canvas colorSpace:_colorSpace];
+        CFRelease(videoPB);
+
+        _renderedTotal++;
+        _fpsCounter++;
+        double now = CACurrentMediaTime();
+        if (now - _fpsWindowStart >= 1.0) {
+            _fps = (double)_fpsCounter / (now - _fpsWindowStart);
+            _fpsCounter = 0;
+            _fpsWindowStart = now;
+        }
+        _lastPTS = itemTime;
+        _lastOutputHostTime = hostTime;
+        return YES;
+    }
+}
+
+- (CIImage *)buildImageFromVideo:(CVPixelBufferRef)videoPB
+                          camera:(CVPixelBufferRef)cameraPB
+                          canvas:(CGRect)canvas {
     OLSettings *st = [OLSettings shared];
     const float ds = [self effectiveDisturbance];
-    const CGRect canvas = CGRectMake(0, 0, (CGFloat)tw, (CGFloat)th);
 
     CIImage *img = [CIImage imageWithCVPixelBuffer:videoPB];
     img = OLFillToCanvas(img, canvas);
@@ -571,7 +625,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
 
     // 随机平滑位移抖动（一阶低通，避免生硬跳动）
     if (st.jitterStrength > 0.01f) {
-        CGFloat amp = (th / 720.0) * 9.0 * st.jitterStrength * (0.55 + ds);
+        CGFloat amp = (canvas.size.height / 720.0) * 9.0 * st.jitterStrength * (0.55 + ds);
         CGFloat dx = OLRand11() * amp;
         CGFloat dy = OLRand11() * amp;
         _jitter.x = _jitter.x * 0.74 + dx * 0.26;
@@ -597,11 +651,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
             img = [[alpha outputImage] imageByCompositingOverImage:cam];
         }
     }
-
-    CVPixelBufferRef out = OLDequeuePixelBuffer(&_pool, &_poolW, &_poolH, &_poolFmt, tw, th, fmt);
-    if (!out) return NULL;
-    [_ci render:img toCVPixelBuffer:out bounds:canvas colorSpace:_colorSpace];
-    return out;
+    return img;
 }
 
 - (CIImage *)applyEnhancementsToImage:(CIImage *)img canvas:(CGRect)canvas ds:(float)ds {

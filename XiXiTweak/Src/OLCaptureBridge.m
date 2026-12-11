@@ -186,12 +186,37 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     return NULL;
 }
 
+// 就地改写摄像头那一帧的像素内容：
+// 不新建 CMSampleBuffer、不新建 CVPixelBuffer、不做任何 retain/release，
+// 因此不存在"所有权被 VESDK 接管"导致的二次释放问题。
+- (BOOL)patchVideoBufferInPlace:(CMSampleBufferRef)sampleBuffer {
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pb) return NO;
+    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) return NO;
+    BOOL ok = [[OLMaterialProcessor shared] renderIntoTarget:pb hostTime:CACurrentMediaTime()];
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return ok;
+}
+
 - (void)captureOutput:(AVCaptureOutput *)output
   didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
          fromConnection:(AVCaptureConnection *)connection {
     id target = self.target;
     if (!target) return;
 
+    // 视频：就地改写像素，然后把**原始** sample buffer 原样转发。
+    // 对象所有权始终在 TikTok 手里，不存在重复释放的可能。
+    if (self.kind == 0) {
+        [self patchVideoBufferInPlace:sampleBuffer];
+        if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+            [(id<AVCaptureVideoDataOutputSampleBufferDelegate>)target captureOutput:output
+                                                             didOutputSampleBuffer:sampleBuffer
+                                                                    fromConnection:connection];
+        }
+        return;
+    }
+
+    // 音频：仍然换 sample buffer（这条链没有"接管释放"行为）
     CMSampleBufferRef replacement = [self replacementForBuffer:sampleBuffer];
     if (replacement) {
         if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
@@ -199,13 +224,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                                                              didOutputSampleBuffer:replacement
                                                                     fromConnection:connection];
         }
-        // 实测：TikTok 的 VESDK 会自己释放我们交出去的 buffer（它按"接管"处理）。
-        // 我们再 retain / park / CFRelease 都会造成二次释放，直接 SIGTRAP。
-        // 视频链路：交出去之后彻底不碰。
-        // 音频链路：保持我们自己的所有权语义（那条链没有接管行为）。
-        if (self.kind == 1) {
-            CFRelease(replacement);
-        }
+        CFRelease(replacement);
         return;
     }
     if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {

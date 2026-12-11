@@ -63,6 +63,14 @@ NS_ASSUME_NONNULL_BEGIN
                                               cameraBuffer:(CVPixelBufferRef _Nullable)cameraBuffer
                                                     outPTS:(CMTime *)outPTS CF_RETURNS_RETAINED;
 
+/**
+ 就地渲染：把处理后的画面直接画进调用方提供的像素缓冲（摄像头那一帧），
+ 不新建 CMSampleBuffer、不新建像素缓冲、不涉及任何所有权转移。
+ 返回 YES 表示已写入（调用方应把**原始** sample buffer 原样转发）。
+ */
+- (BOOL)renderIntoTarget:(CVPixelBufferRef _Nonnull)target
+                hostTime:(CFTimeInterval)hostTime;
+
 - (void)unload;
 
 @end
