@@ -45,6 +45,12 @@ FOUNDATION_EXPORT CMSampleBufferRef _Nullable OLCreateVideoSampleBuffer(CVPixelB
 - (void)noteReplacementFailure;
 - (void)noteReplacementSuccess;
 
+// 面板实时诊断：判断"开播那条链路"到底有没有经过我们
+- (NSString *)diagnostics;
+- (void)noteDelegateName:(NSString *)name;
+- (void)noteVideoFrame;
+- (void)notePatchResult:(BOOL)ok lockFailed:(BOOL)lockFailed size:(CGSize)size;
+
 @end
 
 NS_ASSUME_NONNULL_END

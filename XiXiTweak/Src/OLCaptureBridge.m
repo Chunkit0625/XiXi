@@ -192,7 +192,11 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 - (BOOL)patchVideoBufferInPlace:(CMSampleBufferRef)sampleBuffer {
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) return NO;
-    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) return NO;
+    CGSize size = CGSizeMake((CGFloat)CVPixelBufferGetWidth(pb), (CGFloat)CVPixelBufferGetHeight(pb));
+    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
+        [[OLCaptureBridge shared] notePatchResult:NO lockFailed:YES size:size];
+        return NO;
+    }
     BOOL ok = NO;
     @try {
         ok = [[OLMaterialProcessor shared] renderIntoTarget:pb hostTime:CACurrentMediaTime()];
@@ -201,6 +205,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         ok = NO;
     }
     CVPixelBufferUnlockBaseAddress(pb, 0);
+    [[OLCaptureBridge shared] notePatchResult:ok lockFailed:NO size:size];
     return ok;
 }
 
@@ -213,6 +218,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     // 视频：就地改写像素，然后把**原始** sample buffer 原样转发。
     // 对象所有权始终在 TikTok 手里，不存在重复释放的可能。
     if (self.kind == 0) {
+        [[OLCaptureBridge shared] noteVideoFrame];
         [self patchVideoBufferInPlace:sampleBuffer];
         if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
             [(id<AVCaptureVideoDataOutputSampleBufferDelegate>)target captureOutput:output
@@ -261,6 +267,14 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     NSMutableDictionary<NSString *, OLCaptureProxy *> *_proxies;
     NSInteger _failCount;
     CFAbsoluteTime _pauseUntil;
+
+    // 诊断计数（面板里实时显示，用来判断"开播那条链路有没有经过我们"）
+    NSUInteger _videoFrames;
+    NSUInteger _patchOK;
+    NSUInteger _patchFail;
+    NSUInteger _lockFail;
+    size_t _lastPatchW, _lastPatchH;
+    NSMutableSet<NSString *> *_delegateNames;
 }
 @end
 
@@ -276,9 +290,40 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 - (instancetype)init {
     if ((self = [super init])) {
         _proxies = [NSMutableDictionary dictionary];
+        _delegateNames = [NSMutableSet set];
         _pixelFormat = (OSType)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     }
     return self;
+}
+
+- (NSString *)diagnostics {
+    @synchronized (self) {
+        return [NSString stringWithFormat:@"帧=%lu 补丁成功=%lu 失败=%lu 锁失败=%lu 最近=%zux%zu 代理=%lu delegate=%@",
+                (unsigned long)_videoFrames,
+                (unsigned long)_patchOK,
+                (unsigned long)_patchFail,
+                (unsigned long)_lockFail,
+                _lastPatchW, _lastPatchH,
+                (unsigned long)_proxies.count,
+                _delegateNames.count ? [_delegateNames.allObjects componentsJoinedByString:@","] : @"-"];
+    }
+}
+
+- (void)noteDelegateName:(NSString *)name {
+    if (!name) return;
+    @synchronized (self) { [_delegateNames addObject:name]; }
+}
+
+- (void)noteVideoFrame {
+    @synchronized (self) { _videoFrames++; }
+}
+
+- (void)notePatchResult:(BOOL)ok lockFailed:(BOOL)lockFailed size:(CGSize)size {
+    @synchronized (self) {
+        if (lockFailed) _lockFail++;
+        else if (ok) { _patchOK++; _lastPatchW = (size_t)size.width; _lastPatchH = (size_t)size.height; }
+        else _patchFail++;
+    }
 }
 
 - (OSType)capturePixelFormat { return _pixelFormat; }
@@ -322,6 +367,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         proxy.target = delegate;
         proxy.kind = kind;
         _proxies[key] = proxy;
+        [self noteDelegateName:NSStringFromClass([delegate class])];
         return proxy;
     }
 }

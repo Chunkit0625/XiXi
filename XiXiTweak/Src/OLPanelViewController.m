@@ -13,6 +13,7 @@
 #import "OLPanelViewController.h"
 #import "OLMaterialProcessor.h"
 #import "OLMaterialAudioSource.h"
+#import "OLCaptureBridge.h"
 #import "OLSettings.h"
 #import "OLOverlayWindow.h"
 #import "OLCommon.h"
@@ -37,6 +38,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     UILabel *_statusLabel;
     UILabel *_infoLabel;
     UILabel *_footerLabel;
+    UILabel *_capDiagLabel;
 
     UIButton *_collapseButton;
     UIButton *_liveButton;
@@ -283,6 +285,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 
     _ratioSlider = nil; _progressSlider = nil; _disturbanceSlider = nil; _delaySlider = nil;
     _ratioValueLabel = nil; _progressValueLabel = nil; _disturbanceValueLabel = nil; _delayValueLabel = nil;
+    _capDiagLabel = nil;
     _videoNameLabel = nil; _videoMetaLabel = nil; _thumbView = nil;
     _liveButton = nil; _playButton = nil; _statusLabel = nil; _infoLabel = nil;
     _rotationControl = nil; _speedControl = nil; _footerLabel = nil;
@@ -754,6 +757,14 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         [self copyDiagnostics];
     }]];
 
+    // 采集链路实时计数：开播时看这里，就知道推流那条路有没有经过我们
+    _capDiagLabel = [self label:@"采集诊断：-"
+                           size:10
+                          color:[UIColor colorWithWhite:0.55 alpha:1.0]
+                         weight:UIFontWeightRegular];
+    _capDiagLabel.numberOfLines = 0;
+    [_stack addArrangedSubview:_capDiagLabel];
+
     _footerLabel = [self label:@"延迟链：素材解码 → 语音取样点后移 → 采集时间戳对齐。目标值与实际值误差 < 1 个音频回调周期。"
                          size:11
                         color:[UIColor colorWithWhite:0.55 alpha:1.0]
@@ -859,6 +870,9 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     }
     if (_delayValueLabel) {
         _delayValueLabel.text = [NSString stringWithFormat:@"%ldms", (long)st.audioDelayMs];
+    }
+    if (_capDiagLabel) {
+        _capDiagLabel.text = [@"采集诊断：" stringByAppendingString:[[OLCaptureBridge shared] diagnostics]];
     }
 }
 
