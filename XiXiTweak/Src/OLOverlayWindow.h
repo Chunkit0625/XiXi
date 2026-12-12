@@ -19,6 +19,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)shared;
 - (void)presentIfNeeded;
 - (void)raise;
+- (void)togglePanel;
 - (void)dismiss;
 @end
 

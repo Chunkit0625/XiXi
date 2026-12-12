@@ -13,6 +13,39 @@
 
 #pragma mark - 工具
 
+// 把像素缓冲内容整块拷贝（单平面 / 双平面都支持）。
+// 混合模式必须用：目标缓冲既是摄像头原画面又是输出目标，读写同一块会打架。
+static void OLCopyPixelBufferContents(CVPixelBufferRef src, CVPixelBufferRef dst) {
+    if (!src || !dst) return;
+    const size_t planes = CVPixelBufferGetPlaneCount(src);
+    CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(dst, 0);
+    if (planes == 0) {
+        const size_t h = CVPixelBufferGetHeight(src);
+        const size_t bpr = CVPixelBufferGetBytesPerRow(src);
+        void *s = CVPixelBufferGetBaseAddress(src);
+        void *d = CVPixelBufferGetBaseAddress(dst);
+        if (s && d) memcpy(d, s, bpr * h);
+    } else {
+        for (size_t p = 0; p < planes; p++) {
+            const size_t h = CVPixelBufferGetHeightOfPlane(src, p);
+            const size_t sbpr = CVPixelBufferGetBytesPerRowOfPlane(src, p);
+            const size_t dbpr = CVPixelBufferGetBytesPerRowOfPlane(dst, p);
+            const uint8_t *s = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(src, p);
+            uint8_t *d = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, p);
+            if (!s || !d) continue;
+            if (sbpr == dbpr) {
+                memcpy(d, s, sbpr * h);
+            } else {
+                const size_t rowBytes = MIN(sbpr, dbpr);
+                for (size_t y = 0; y < h; y++) memcpy(d + y * dbpr, s + y * sbpr, rowBytes);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+}
+
 // 直通模式开关：3.5GB 以下设备（iPhone X / 8 这类）自动启用。
 // 故意不依赖 OLSettings 的新属性，避免头文件版本不一致导致编译失败。
 static BOOL OLDirectPassEnabled(void) {
@@ -141,8 +174,12 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     CVPixelBufferPoolRef _pool;
     size_t _poolW, _poolH;
     OSType _poolFmt;
+    CVPixelBufferPoolRef _blendPool;    // 混合模式的临时缓冲（读写同一块会打架）
+    size_t _blendW, _blendH;
+    OSType _blendFmt;
 
     CVPixelBufferRef _lastOutput;
+    CVPixelBufferRef _lastSourceFrame;   // 上一帧素材，供"没有新帧"时复用，避免闪回真机
     CMTime _lastPTS;
     CFTimeInterval _lastOutputHostTime;
     NSInteger _holdFrames;
@@ -156,6 +193,8 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     BOOL _live;
     BOOL _playing;
     BOOL _streamMode;
+    AVAudioPlayer *_speakerPlayer;         // 外放兜底：素材原声直接放出来，让麦克风收进去
+    CFTimeInterval _liveStartTime;
     UIImage *_thumb;
     NSURL *_url;
 
@@ -365,6 +404,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     [_player pause];
     _playing = NO;
     _streamMode = NO;
+    [self stopSpeakerPlayback];
     _player = nil;
     _item = nil;
     _output = nil;
@@ -372,6 +412,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     _thumb = nil;
     @synchronized (self) {
         if (_lastOutput) { CFRelease(_lastOutput); _lastOutput = NULL; }
+        if (_lastSourceFrame) { CFRelease(_lastSourceFrame); _lastSourceFrame = NULL; }
         _holdFrames = 0;
     }
 }
@@ -448,12 +489,51 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     };
     if (!_output) { finish(NO, @"请先在「素材」页选择视频"); return; }
     _live = YES;
+    _liveStartTime = CACurrentMediaTime();
     [self play];
-    // 只有真要接管音频时才解码音轨（否则白占 30MB+，3GB 设备扛不住）
+    // 只有真要接管音频时才解码音轨（否则白占内存）
     [self syncAudioSource];
+    [self maybeStartSpeakerPlayback];   // 外放模式：开播即放素材原声
     [[OLPreviewOverlay shared] refresh];
     finish(YES, @"已开始");
     OLLog(@"live start");
+}
+
+#pragma mark - 外放模式（素材原声直接放出来，麦克风收进去）
+
+// 开播即放，不做任何"钩子是否生效"的判断；
+// 同时告诉采集桥音频链路走直通，避免双重声音。
+- (void)maybeStartSpeakerPlayback {
+    OLSettings *st = [OLSettings shared];
+    if (!_live || !st.replaceAudio || !st.audioEnabled) return;
+    if (!_url || _streamMode) return;
+
+    if (_speakerPlayer) {
+        if (_playing && !_speakerPlayer.isPlaying) [_speakerPlayer play];
+        double matTime = CMTimeGetSeconds(_player.currentTime);
+        if (isfinite(matTime) && fabs(_speakerPlayer.currentTime - matTime) > 0.8) {
+            _speakerPlayer.currentTime = MAX(0.0, matTime);
+        }
+        return;
+    }
+
+    NSError *err = nil;
+    AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithContentsOfURL:_url error:&err];
+    if (!p) { OLLog(@"speaker init fail: %@", err); return; }
+    p.numberOfLoops = -1;
+    p.volume = 0.95;
+    if (![p play]) { OLLog(@"speaker play fail"); return; }
+    _speakerPlayer = p;
+    [[OLCaptureBridge shared] setAudioPassthrough:YES];
+    OLLog(@"speaker playback started");
+}
+
+- (void)stopSpeakerPlayback {
+    if (!_speakerPlayer) return;
+    [_speakerPlayer stop];
+    _speakerPlayer = nil;
+    [[OLCaptureBridge shared] setAudioPassthrough:NO];
+    OLLog(@"speaker stopped");
 }
 
 // 按开关状态决定是否把素材音轨解码进内存
@@ -469,9 +549,11 @@ static CIImage *OLCreateDustImage(CGFloat size) {
 
 - (void)stopLive {
     _live = NO;
+    [self stopSpeakerPlayback];
     [self pause];
     @synchronized (self) {
         if (_lastOutput) { CFRelease(_lastOutput); _lastOutput = NULL; }
+        if (_lastSourceFrame) { CFRelease(_lastSourceFrame); _lastSourceFrame = NULL; }
         _holdFrames = 0;
     }
     [[OLPreviewOverlay shared] refresh];
@@ -614,29 +696,65 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     OLSettings *st = [OLSettings shared];
     if (!_live || !st.videoEnabled || !_output || !_player) return NO;
     if (!target) return NO;
+    [self maybeStartSpeakerPlayback];
 
     @synchronized (self) {
+        OLSettings *st = [OLSettings shared];
+        const CGFloat ratio = (CGFloat)OLClamp(st.materialRatio, 0, 1);
+        // 混合模式：没勾"素材覆盖真机"、占比 < 1、且素材还没完全盖住画面
+        const BOOL wantBlend = (!st.coverRealCamera && ratio < 0.995);
+
         CMTime itemTime = [_output itemTimeForHostTime:hostTime];
         CVPixelBufferRef videoPB = NULL;
         if ([_output hasNewPixelBufferForItemTime:itemTime]) {
             videoPB = [_output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
         }
         if (!videoPB) {
-            if (_lastOutput && (hostTime - _lastOutputHostTime) < 0.25) {
-                // 没有新帧：把上一帧再画一次，保持画面不闪
-                CGRect canvas = CGRectMake(0, 0, CVPixelBufferGetWidth(target), CVPixelBufferGetHeight(target));
-                CIImage *img = [self buildImageFromVideo:_lastOutput camera:NULL canvas:canvas];
-                [_ci render:img toCVPixelBuffer:target bounds:canvas colorSpace:_colorSpace];
-                return YES;
+            if (_lastSourceFrame) {
+                videoPB = (CVPixelBufferRef)CFRetain(_lastSourceFrame);
+            } else {
+                return NO;
             }
-            return NO;
+        } else {
+            if (_lastSourceFrame) CFRelease(_lastSourceFrame);
+            _lastSourceFrame = (CVPixelBufferRef)CFRetain(videoPB);
         }
 
         const CGRect canvas = CGRectMake(0, 0, CVPixelBufferGetWidth(target), CVPixelBufferGetHeight(target));
-        // camera 传 NULL：目标就是摄像头缓冲本身，拿它当背景混合没有意义
-        CIImage *img = [self buildImageFromVideo:videoPB camera:NULL canvas:canvas];
-        [_ci render:img toCVPixelBuffer:target bounds:canvas colorSpace:_colorSpace];
-        CFRelease(videoPB);
+        const OSType fmt = CVPixelBufferGetPixelFormatType(target);
+        const size_t tw = (size_t)canvas.size.width;
+        const size_t th = (size_t)canvas.size.height;
+
+        if (wantBlend) {
+            // 先按"纯素材"算好前景（含镜像/旋转/增强）
+            CIImage *fg = [self buildImageFromVideo:videoPB camera:NULL canvas:canvas];
+            CFRelease(videoPB);
+
+            // 摄像头原画面（此刻还在 target 里）读出来当背景
+            CIImage *bg = [CIImage imageWithCVPixelBuffer:target];
+            bg = OLFillToCanvas(bg, canvas);
+
+            CIImage *merged;
+            if (ratio <= 0.005) {
+                merged = bg;
+            } else {
+                CIFilter *alpha = [CIFilter filterWithName:@"CIColorMatrix"];
+                [alpha setValue:fg forKey:kCIInputImageKey];
+                [alpha setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:ratio] forKey:@"inputAVector"];
+                merged = [[alpha outputImage] imageByCompositingOverImage:bg];
+            }
+
+            // 不能直接渲染回 target（读写同一块），先画到临时缓冲再拷回去
+            CVPixelBufferRef scratch = OLDequeuePixelBuffer(&_blendPool, &_blendW, &_blendH, &_blendFmt, tw, th, fmt);
+            if (!scratch) return NO;
+            [_ci render:merged toCVPixelBuffer:scratch bounds:canvas colorSpace:_colorSpace];
+            OLCopyPixelBufferContents(scratch, target);
+            CVPixelBufferRelease(scratch);
+        } else {
+            CIImage *img = [self buildImageFromVideo:videoPB camera:NULL canvas:canvas];
+            [_ci render:img toCVPixelBuffer:target bounds:canvas colorSpace:_colorSpace];
+            CFRelease(videoPB);
+        }
 
         _renderedTotal++;
         _fpsCounter++;

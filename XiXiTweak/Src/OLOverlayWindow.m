@@ -23,6 +23,7 @@
 @end
 
 @interface OLOverlayManager () {
+    OLPanelViewController *_panelVC;
     OLOverlayWindow *_window;
     BOOL _observing;
 }
@@ -60,7 +61,8 @@
     window.windowLevel = UIWindowLevelAlert + 100;
     window.backgroundColor = [UIColor clearColor];
     window.opaque = NO;
-    window.rootViewController = [OLPanelViewController new];
+    _panelVC = [OLPanelViewController new];
+    window.rootViewController = _panelVC;
     window.hidden = NO;
     _window = window;
 
@@ -84,6 +86,10 @@
     // 用层级抖一下强制重排到最前，避免 makeKeyAndVisible 抢走输入焦点
     _window.windowLevel = UIWindowLevelAlert + 99;
     _window.windowLevel = UIWindowLevelAlert + 100;
+}
+
+- (void)togglePanel {
+    [_panelVC togglePanelVisible];
 }
 
 - (void)dismiss {

@@ -86,6 +86,10 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     [self rebuildContent];
     [self refreshDynamic];
 
+    // 默认收起成小球：不再每次启动都弹出来挡画面
+    [self setPanelCollapsed:YES animated:NO];
+    [self layoutCard];
+
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                               target:self
                                             selector:@selector(onTick)
@@ -201,9 +205,23 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     if (_cardWidth == 0) {
         _cardWidth = width;
         _cardHeight = height;
-        _cardOrigin = CGPointMake(bounds.size.width - width - 10.0, 60.0);
+
+        // 恢复上次拖到的位置（没有就用默认右上角）
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        CGPoint saved = CGPointMake([d doubleForKey:@"xixi.panelX"], [d doubleForKey:@"xixi.panelY"]);
+        if (saved.x > 0 || saved.y > 0) {
+            _cardOrigin = saved;
+        } else {
+            _cardOrigin = CGPointMake(bounds.size.width - width - 10.0, 60.0);
+        }
         if (_cardOrigin.y + height > bounds.size.height - 20.0) {
             _cardOrigin.y = MAX(40.0, bounds.size.height - height - 20.0);
+        }
+
+        // 小球位置也恢复
+        CGPoint ball = CGPointMake([d doubleForKey:@"xixi.ballX"], [d doubleForKey:@"xixi.ballY"]);
+        if (ball.x > 0 && ball.y > 0) {
+            _floatingButton.center = ball;
         }
     }
     _cardWidth = width;
@@ -242,6 +260,13 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         _cardOrigin.y += translation.y;
         [pan setTranslation:CGPointZero inView:self.view];
         [self layoutCard];
+    } else if (pan.state == UIGestureRecognizerStateEnded ||
+               pan.state == UIGestureRecognizerStateCancelled) {
+        // 记住位置，下次打开还在原地
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        [d setDouble:_cardOrigin.x forKey:@"xixi.panelX"];
+        [d setDouble:_cardOrigin.y forKey:@"xixi.panelY"];
+        [d synchronize];
     }
 }
 
@@ -255,6 +280,39 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     center.x = MAX(30, MIN(center.x, bounds.size.width - 30));
     center.y = MAX(40, MIN(center.y, bounds.size.height - 40));
     _floatingButton.center = center;
+
+    if (pan.state == UIGestureRecognizerStateEnded ||
+        pan.state == UIGestureRecognizerStateCancelled) {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        [d setDouble:center.x forKey:@"xixi.ballX"];
+        [d setDouble:center.y forKey:@"xixi.ballY"];
+        [d synchronize];
+    }
+}
+
+#pragma mark - 外部控制（音量键 / 其他触发）
+
+- (void)setPanelCollapsed:(BOOL)collapsed animated:(BOOL)animated {
+    if (_collapsed == collapsed) return;
+    void (^apply)(void) = ^{
+        self->_collapsed = collapsed;
+        self->_card.hidden = collapsed;
+        self->_floatingButton.hidden = !collapsed;
+        if (collapsed) {
+            self->_floatingButton.center = CGPointMake(CGRectGetMidX(self->_card.frame) + self->_cardWidth / 2 - 26,
+                                                       CGRectGetMinY(self->_card.frame) + 26);
+        }
+    };
+    if (animated) {
+        [UIView transitionWithView:self.view duration:0.18 options:UIViewAnimationOptionTransitionCrossDissolve
+                        animations:apply completion:nil];
+    } else {
+        apply();
+    }
+}
+
+- (void)togglePanelVisible {
+    [self setPanelCollapsed:!_collapsed animated:YES];
 }
 
 - (void)toggleCollapse {

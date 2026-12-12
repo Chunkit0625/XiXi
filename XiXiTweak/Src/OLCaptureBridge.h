@@ -56,6 +56,11 @@ FOUNDATION_EXPORT CMSampleBufferRef _Nullable OLCreateVideoSampleBuffer(CVPixelB
 - (void)noteAudioFrame:(BOOL)replaced;
 - (void)noteAudioFrameSkipped;
 - (void)noteAudioSampleBuffer:(BOOL)replaced;
+- (NSUInteger)audioReplacementFrames;
+
+// 外放模式：音频链路完全直通，不再替换（避免和扬声器外放叠成双重声音）
+- (void)setAudioPassthrough:(BOOL)on;
+- (BOOL)audioPassthrough;
 
 @end
 

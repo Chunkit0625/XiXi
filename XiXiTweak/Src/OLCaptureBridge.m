@@ -13,6 +13,33 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+// 枚举可能的音频采集类，用来定位 TikTok 直播麦克风走的是哪一路
+static NSString *OLAudioClassCandidates(void) {
+    static NSString *cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *names = [NSMutableArray array];
+        int count = objc_getClassList(NULL, 0);
+        if (count > 0) {
+            Class *classes = (__unsafe_unretained Class *)malloc(sizeof(Class) * (size_t)count);
+            if (classes) {
+                count = objc_getClassList(classes, count);
+                for (int i = 0; i < count; i++) {
+                    const char *n = class_getName(classes[i]);
+                    if (!n) continue;
+                    NSString *nm = [NSString stringWithUTF8String:n];
+                    if ([nm containsString:@"Audio"] || [nm containsString:@"Recorder"] || [nm containsString:@"CaptureKit"]) {
+                        [names addObject:nm];
+                        if (names.count >= 10) break;
+                    }
+                }
+                free(classes);
+            }
+        }
+        cached = names.count ? [names componentsJoinedByString:@","] : @"-";
+    });
+    return cached;
+}
 #pragma mark - CMSampleBuffer 构造
 
 static void OLCopySampleAttachments(CMSampleBufferRef from, CMSampleBufferRef to) {
@@ -168,7 +195,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     }
 
     // 音频：只有「声音替换」或「音频噪声」开启时才接管
-    if (!st.audioEnabled || (!st.replaceAudio && !st.audioNoise)) {
+    if (!st.audioEnabled || (!st.replaceAudio && !st.audioNoise) || [[OLCaptureBridge shared] audioPassthrough]) {
         [[OLCaptureBridge shared] noteAudioSampleBuffer:NO];
         return NULL;
     }
@@ -284,6 +311,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     NSUInteger _tapInstalls;
     NSUInteger _audioSBFrames;
     NSUInteger _audioSBOK;
+    BOOL _audioPassthrough;
 }
 @end
 
@@ -310,7 +338,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         return [NSString stringWithFormat:
                 @"帧=%lu 补丁=%lu/%lu 锁失败=%lu 最近=%zux%zu\n"
                  "音频: tap注册=%lu tap帧=%lu 替换=%lu 跳过=%lu | 采集帧=%lu 替换=%lu\n"
-                 "delegate=%@",
+                 "delegate=%@\n音频类候选=%@",
                 (unsigned long)_videoFrames,
                 (unsigned long)_patchOK,
                 (unsigned long)_patchFail,
@@ -322,7 +350,8 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                 (unsigned long)_audioSkipped,
                 (unsigned long)_audioSBFrames,
                 (unsigned long)_audioSBOK,
-                _delegateNames.count ? [_delegateNames.allObjects componentsJoinedByString:@","] : @"-"];
+                _delegateNames.count ? [_delegateNames.allObjects componentsJoinedByString:@","] : @"-",
+                OLAudioClassCandidates()];
     }
 }
 
@@ -339,6 +368,18 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 
 - (void)noteAudioFrameSkipped {
     @synchronized (self) { _audioSkipped++; }
+}
+
+- (void)setAudioPassthrough:(BOOL)on {
+    @synchronized (self) { _audioPassthrough = on; }
+}
+
+- (BOOL)audioPassthrough {
+    @synchronized (self) { return _audioPassthrough; }
+}
+
+- (NSUInteger)audioReplacementFrames {
+    @synchronized (self) { return _audioOK + _audioSBOK; }
 }
 
 - (void)noteAudioSampleBuffer:(BOOL)replaced {
@@ -505,7 +546,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     // 免得"开播后才打开声音替换"时 tap 没被包到。
     AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         OLSettings *s = [OLSettings shared];
-        if (s.audioEnabled && (s.replaceAudio || s.audioNoise) && buffer.frameLength > 0) {
+        if (s.audioEnabled && (s.replaceAudio || s.audioNoise) && buffer.frameLength > 0 && ![[OLCaptureBridge shared] audioPassthrough]) {
             float noise = s.audioNoise ? MAX(0.15f, s.disturbanceStrength) : 0.0f;
             BOOL ok = [[OLMaterialAudioSource shared] fillPCMBuffer:buffer
                                                       materialTime:[[OLMaterialProcessor shared] currentTime]

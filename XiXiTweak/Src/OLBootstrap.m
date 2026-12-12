@@ -11,6 +11,59 @@
 #import "OLSettings.h"
 #import "OLCommon.h"
 
+#pragma mark - 音量键唤起（双击音量下键 = 开关面板）
+
+@interface OLVolumeTrigger : NSObject {
+    BOOL _observing;
+    CFTimeInterval _lastDown;
+}
++ (instancetype)shared;
+- (void)start;
+@end
+
+@implementation OLVolumeTrigger
+
++ (instancetype)shared {
+    static OLVolumeTrigger *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [OLVolumeTrigger new]; });
+    return inst;
+}
+
+- (void)start {
+    if (_observing) return;
+    @try {
+        [[AVAudioSession sharedInstance] addObserver:self
+                                          forKeyPath:@"outputVolume"
+                                             options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
+                                             context:NULL];
+        _observing = YES;
+        OLLog(@"volume trigger armed");
+    } @catch (NSException *e) {
+        OLLog(@"volume observe failed: %@", e.reason);
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (![keyPath isEqualToString:@"outputVolume"]) return;
+    float newV = [change[NSKeyValueChangeNewKey] floatValue];
+    float oldV = [change[NSKeyValueChangeOldKey] floatValue];
+    if (newV >= oldV) return;      // 只关心"按了音量下"
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - _lastDown < 0.8) {   // 0.8 秒内按两下
+        _lastDown = 0;
+        OLDispatchMain(^{ [[OLOverlayManager shared] togglePanel]; });
+    } else {
+        _lastDown = now;
+    }
+}
+
+@end
+
 static void OLTPresentPanel(void) {
     [[OLOverlayManager shared] presentIfNeeded];
 
@@ -49,6 +102,9 @@ void OLBootstrapInstall(void) {
                 [[OLOverlayManager shared] presentIfNeeded];
                 [[OLOverlayManager shared] raise];
             }];
+
+            // 6) 双击音量下键 = 开关面板（开播时不用去点右上角）
+            [[OLVolumeTrigger shared] start];
         }
     });
 }
