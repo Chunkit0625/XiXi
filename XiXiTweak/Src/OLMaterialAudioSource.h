@@ -42,6 +42,16 @@ NS_ASSUME_NONNULL_BEGIN
              noiseAmount:(float)noiseAmount
                outBuffer:(CMSampleBufferRef _Nullable * _Nonnull)outBuffer;
 
+/**
+ 就地填写一个 AVAudioPCMBuffer（AVAudioEngine 输入节点 tap 用）。
+ 素材音频直接写进回调给的 buffer，麦克风声音被覆盖，不涉及任何对象所有权。
+ 支持 Float32 / Int16、单声道 / 立体声。
+ */
+- (BOOL)fillPCMBuffer:(AVAudioPCMBuffer *)buffer
+         materialTime:(CMTime)materialTime
+              delayMs:(NSInteger)delayMs
+          noiseAmount:(float)noiseAmount;
+
 @end
 
 NS_ASSUME_NONNULL_END

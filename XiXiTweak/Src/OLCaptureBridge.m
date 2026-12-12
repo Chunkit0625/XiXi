@@ -275,6 +275,10 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     NSUInteger _lockFail;
     size_t _lastPatchW, _lastPatchH;
     NSMutableSet<NSString *> *_delegateNames;
+
+    // 音频诊断
+    NSUInteger _audioFrames;
+    NSUInteger _audioOK;
 }
 @end
 
@@ -298,14 +302,22 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 
 - (NSString *)diagnostics {
     @synchronized (self) {
-        return [NSString stringWithFormat:@"帧=%lu 补丁成功=%lu 失败=%lu 锁失败=%lu 最近=%zux%zu 代理=%lu delegate=%@",
+        return [NSString stringWithFormat:@"帧=%lu 补丁=%lu/%lu 锁失败=%lu 最近=%zux%zu | 音频帧=%lu 替换=%lu | delegate=%@",
                 (unsigned long)_videoFrames,
                 (unsigned long)_patchOK,
                 (unsigned long)_patchFail,
                 (unsigned long)_lockFail,
                 _lastPatchW, _lastPatchH,
-                (unsigned long)_proxies.count,
+                (unsigned long)_audioFrames,
+                (unsigned long)_audioOK,
                 _delegateNames.count ? [_delegateNames.allObjects componentsJoinedByString:@","] : @"-"];
+    }
+}
+
+- (void)noteAudioFrame:(BOOL)replaced {
+    @synchronized (self) {
+        _audioFrames++;
+        if (replaced) _audioOK++;
     }
 }
 
@@ -394,6 +406,12 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                               @selector(stopRunning),
                               @selector(olb_stopRunning));
 
+    // 直播的麦克风多半走 AVAudioEngine 输入 tap，而不是 AVCaptureAudioDataOutput。
+    // 拦 tap 的 block，把素材音频就地写进回调 buffer（不动任何对象所有权）。
+    OLExchangeInstanceMethods([AVAudioInputNode class],
+                              @selector(installTapOnBus:bufferSize:format:block:),
+                              @selector(olb_installTapOnBus:bufferSize:format:block:));
+
     OLLog(@"capture bridge installed");
 }
 
@@ -438,5 +456,48 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     [self olb_stopRunning];
     [[OLPreviewOverlay shared] refresh];
 }
+
+@end
+
+#pragma mark - AVAudioEngine 输入 tap 拦截（直播麦克风走这条路）
+
+@implementation AVAudioInputNode (OLTapHook)
+
+- (void)olb_installTapOnBus:(AVAudioNodeBus)bus
+                 bufferSize:(AVAudioFrameCount)bufferSize
+                     format:(AVAudioFormat *)format
+                      block:(AVAudioNodeTapBlock)block {
+    if (!block) {
+        [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:block];
+        return;
+    }
+
+    OLSettings *st = [OLSettings shared];
+    if (!st.replaceAudio && !st.audioNoise) {
+        // 没开声音替换：保持原样，麦克风直通
+        [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:block];
+        return;
+    }
+
+    AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        OLSettings *s = [OLSettings shared];
+        if (s.audioEnabled && (s.replaceAudio || s.audioNoise)) {
+            float noise = s.audioNoise ? MAX(0.15f, s.disturbanceStrength) : 0.0f;
+            BOOL ok = [[OLMaterialAudioSource shared] fillPCMBuffer:buffer
+                                                      materialTime:[[OLMaterialProcessor shared] currentTime]
+                                                           delayMs:s.audioDelayMs
+                                                       noiseAmount:noise];
+            [[OLCaptureBridge shared] noteAudioFrame:ok];
+        } else {
+            [[OLCaptureBridge shared] noteAudioFrame:NO];
+        }
+        if (block) block(buffer, when);
+    };
+
+    OLLog(@"tap hooked on input node (bus %u, %u frames)", (unsigned)bus, (unsigned)bufferSize);
+    [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:wrapped];
+}
+
+@end
 
 @end
