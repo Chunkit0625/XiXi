@@ -784,6 +784,9 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
      [[OLMaterialAudioSource shared] isReady],
      [[OLMaterialAudioSource shared] sourceSampleRate],
      (unsigned long)[[OLMaterialAudioSource shared] sourceChannels]];
+    [text appendString:@"\n---- 采集桥 ----\n"];
+    [text appendString:[[OLCaptureBridge shared] diagnostics]];
+    [text appendString:@"\n"];
     [UIPasteboard generalPasteboard].string = text;
     [self toast:@"诊断信息已复制到剪贴板"];
 }

@@ -51,6 +51,12 @@ FOUNDATION_EXPORT CMSampleBufferRef _Nullable OLCreateVideoSampleBuffer(CVPixelB
 - (void)noteVideoFrame;
 - (void)notePatchResult:(BOOL)ok lockFailed:(BOOL)lockFailed size:(CGSize)size;
 
+// 音频诊断
+- (void)noteTapInstall;
+- (void)noteAudioFrame:(BOOL)replaced;
+- (void)noteAudioFrameSkipped;
+- (void)noteAudioSampleBuffer:(BOOL)replaced;
+
 @end
 
 NS_ASSUME_NONNULL_END

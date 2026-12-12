@@ -168,22 +168,23 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     }
 
     // 音频：只有「声音替换」或「音频噪声」开启时才接管
-    if (!st.audioEnabled) return NULL;
-    if (!st.replaceAudio && !st.audioNoise) return NULL;
+    if (!st.audioEnabled || (!st.replaceAudio && !st.audioNoise)) {
+        [[OLCaptureBridge shared] noteAudioSampleBuffer:NO];
+        return NULL;
+    }
 
     CMTime materialTime = [[OLMaterialProcessor shared] currentTime];
     if (![[OLMaterialProcessor shared] isLive]) materialTime = kCMTimeZero;
 
     float noise = st.audioNoise ? MAX(0.15f, st.disturbanceStrength) : 0.0f;
     CMSampleBufferRef out = NULL;
-    if ([[OLMaterialAudioSource shared] fillSampleBuffer:sampleBuffer
-                                            materialTime:materialTime
-                                                 delayMs:st.audioDelayMs
-                                             noiseAmount:noise
-                                               outBuffer:&out]) {
-        return out;
-    }
-    return NULL;
+    BOOL ok = [[OLMaterialAudioSource shared] fillSampleBuffer:sampleBuffer
+                                                  materialTime:materialTime
+                                                       delayMs:st.audioDelayMs
+                                                   noiseAmount:noise
+                                                     outBuffer:&out];
+    [[OLCaptureBridge shared] noteAudioSampleBuffer:ok];
+    return ok ? out : NULL;
 }
 
 // 就地改写摄像头那一帧的像素内容：
@@ -279,6 +280,10 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     // 音频诊断
     NSUInteger _audioFrames;
     NSUInteger _audioOK;
+    NSUInteger _audioSkipped;
+    NSUInteger _tapInstalls;
+    NSUInteger _audioSBFrames;
+    NSUInteger _audioSBOK;
 }
 @end
 
@@ -302,22 +307,44 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 
 - (NSString *)diagnostics {
     @synchronized (self) {
-        return [NSString stringWithFormat:@"帧=%lu 补丁=%lu/%lu 锁失败=%lu 最近=%zux%zu | 音频帧=%lu 替换=%lu | delegate=%@",
+        return [NSString stringWithFormat:
+                @"帧=%lu 补丁=%lu/%lu 锁失败=%lu 最近=%zux%zu\n"
+                 "音频: tap注册=%lu tap帧=%lu 替换=%lu 跳过=%lu | 采集帧=%lu 替换=%lu\n"
+                 "delegate=%@",
                 (unsigned long)_videoFrames,
                 (unsigned long)_patchOK,
                 (unsigned long)_patchFail,
                 (unsigned long)_lockFail,
                 _lastPatchW, _lastPatchH,
+                (unsigned long)_tapInstalls,
                 (unsigned long)_audioFrames,
                 (unsigned long)_audioOK,
+                (unsigned long)_audioSkipped,
+                (unsigned long)_audioSBFrames,
+                (unsigned long)_audioSBOK,
                 _delegateNames.count ? [_delegateNames.allObjects componentsJoinedByString:@","] : @"-"];
     }
+}
+
+- (void)noteTapInstall {
+    @synchronized (self) { _tapInstalls++; }
 }
 
 - (void)noteAudioFrame:(BOOL)replaced {
     @synchronized (self) {
         _audioFrames++;
         if (replaced) _audioOK++;
+    }
+}
+
+- (void)noteAudioFrameSkipped {
+    @synchronized (self) { _audioSkipped++; }
+}
+
+- (void)noteAudioSampleBuffer:(BOOL)replaced {
+    @synchronized (self) {
+        _audioSBFrames++;
+        if (replaced) _audioSBOK++;
     }
 }
 
@@ -467,21 +494,18 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                  bufferSize:(AVAudioFrameCount)bufferSize
                      format:(AVAudioFormat *)format
                       block:(AVAudioNodeTapBlock)block {
+    [[OLCaptureBridge shared] noteTapInstall];
+
     if (!block) {
         [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:block];
         return;
     }
 
-    OLSettings *st = [OLSettings shared];
-    if (!st.replaceAudio && !st.audioNoise) {
-        // 没开声音替换：保持原样，麦克风直通
-        [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:block];
-        return;
-    }
-
+    // 永远包一层：开不开关、哪个时刻开，都在回调里现场判断，
+    // 免得"开播后才打开声音替换"时 tap 没被包到。
     AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         OLSettings *s = [OLSettings shared];
-        if (s.audioEnabled && (s.replaceAudio || s.audioNoise)) {
+        if (s.audioEnabled && (s.replaceAudio || s.audioNoise) && buffer.frameLength > 0) {
             float noise = s.audioNoise ? MAX(0.15f, s.disturbanceStrength) : 0.0f;
             BOOL ok = [[OLMaterialAudioSource shared] fillPCMBuffer:buffer
                                                       materialTime:[[OLMaterialProcessor shared] currentTime]
@@ -489,12 +513,14 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                                                        noiseAmount:noise];
             [[OLCaptureBridge shared] noteAudioFrame:ok];
         } else {
-            [[OLCaptureBridge shared] noteAudioFrame:NO];
+            [[OLCaptureBridge shared] noteAudioFrameSkipped];
         }
         if (block) block(buffer, when);
     };
 
-    OLLog(@"tap hooked on input node (bus %u, %u frames)", (unsigned)bus, (unsigned)bufferSize);
+    OLLog(@"tap hooked on input node (bus %u, %u frames, %.0fHz ch=%u)",
+          (unsigned)bus, (unsigned)bufferSize,
+          format.sampleRate, (unsigned)format.channelCount);
     [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:wrapped];
 }
 
