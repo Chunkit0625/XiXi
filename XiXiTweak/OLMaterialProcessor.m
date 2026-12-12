@@ -8,9 +8,22 @@
 #import "OLMaterialAudioSource.h"
 #import "OLCaptureBridge.h"
 #import "OLPreviewOverlay.h"
+#import "OLStreamLoader.h"
 #import "OLCommon.h"
 
 #pragma mark - 工具
+
+// 直通模式开关：3.5GB 以下设备（iPhone X / 8 这类）自动启用。
+// 故意不依赖 OLSettings 的新属性，避免头文件版本不一致导致编译失败。
+static BOOL OLDirectPassEnabled(void) {
+    static BOOL enabled = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned long long mem = [NSProcessInfo processInfo].physicalMemory;
+        enabled = (mem > 0 && mem <= (3ULL * 1024ULL * 1024ULL * 1024ULL + (512ULL * 1024ULL * 1024ULL)));
+    });
+    return enabled;
+}
 
 // 按需创建 / 复用 CVPixelBufferPool（宽高或格式变化时重建）
 static CVPixelBufferRef OLDequeuePixelBuffer(CVPixelBufferPoolRef *poolPtr,
@@ -142,6 +155,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     id _endObserver;
     BOOL _live;
     BOOL _playing;
+    BOOL _streamMode;
     UIImage *_thumb;
     NSURL *_url;
 
@@ -301,11 +315,56 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     });
 }
 
-- (void)teardownPlayer {
-    if (_endObserver) [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
+- (BOOL)isStreamMode { return _streamMode; }
+
+// 流素材：HLS(.m3u8) 或任何 AVPlayer 能播的直链。
+// RTMP 由电脑端转 HLS（ffmpeg / SRS 一行命令），手机端零依赖、零额外体积。
+- (void)loadStreamURL:(NSURL *)url completion:(void (^)(BOOL, NSString *))completion {
+    void (^finish)(BOOL, NSString *) = ^(BOOL ok, NSString *info) {
+        if (completion) OLDispatchMain(^{ completion(ok, info); });
+    };
+    if (!url || url.absoluteString.length == 0) { finish(NO, @"地址为空"); return; }
+
+    [self teardownPlayer];
+    _streamMode = YES;
+    _url = url;
+
+    AVURLAsset *streamAsset = [[OLStreamLoader shared] assetWithURL:url];
+    AVPlayerItem *item = streamAsset ? [AVPlayerItem playerItemWithAsset:streamAsset]
+                                     : [AVPlayerItem playerItemWithURL:url];
+    item.audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmSpectral;
+    _item = item;
+
+    _player = [AVPlayer playerWithPlayerItem:item];
+    _player.muted = YES;
+    _player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+    if (@available(iOS 10.0, *)) {
+        _player.automaticallyWaitsToMinimizeStalling = NO;
+        [_player playImmediatelyAtRate:1.0f];
+    } else {
+        _player.rate = 1.0f;
+    }
+    _playing = YES;
+
+    NSDictionary *settings = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+    _output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:settings];
+    [_item addOutput:_output];
+
+    // 直播流没有音轨可替换，音频链路直接关掉，省内存
+    [[OLMaterialAudioSource shared] reset];
+
+    OLLog(@"stream loaded: %@", url.absoluteString);
+    finish(YES, @"流已连接");
+}
+
+- (void)teardownPlayer {    if (_endObserver) [[NSNotificationCenter defaultCenter] removeObserver:_endObserver];
     _endObserver = nil;
     [_player pause];
     _playing = NO;
+    _streamMode = NO;
     _player = nil;
     _item = nil;
     _output = nil;
@@ -472,7 +531,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
         }
 
         // ---- 直通模式：尺寸对上就原样顶上，一帧都不渲染 ----
-        if (st.directMode) {
+        if (OLDirectPassEnabled()) {
             const size_t vw = CVPixelBufferGetWidth(videoPB);
             const size_t vh = CVPixelBufferGetHeight(videoPB);
             const size_t cw = cameraBuffer ? CVPixelBufferGetWidth(cameraBuffer) : vw;
@@ -541,9 +600,63 @@ static CIImage *OLCreateDustImage(CGFloat size) {
                           width:(size_t)tw
                          height:(size_t)th
                          format:(OSType)fmt {
+    const CGRect canvas = CGRectMake(0, 0, (CGFloat)tw, (CGFloat)th);
+    CIImage *img = [self buildImageFromVideo:videoPB camera:cameraPB canvas:canvas];
+
+    CVPixelBufferRef out = OLDequeuePixelBuffer(&_pool, &_poolW, &_poolH, &_poolFmt, tw, th, fmt);
+    if (!out) return NULL;
+    [_ci render:img toCVPixelBuffer:out bounds:canvas colorSpace:_colorSpace];
+    return out;
+}
+
+// 直接渲染进调用方给的像素缓冲（摄像头那一帧），不新建任何对象
+- (BOOL)renderIntoTarget:(CVPixelBufferRef)target hostTime:(CFTimeInterval)hostTime {
+    OLSettings *st = [OLSettings shared];
+    if (!_live || !st.videoEnabled || !_output || !_player) return NO;
+    if (!target) return NO;
+
+    @synchronized (self) {
+        CMTime itemTime = [_output itemTimeForHostTime:hostTime];
+        CVPixelBufferRef videoPB = NULL;
+        if ([_output hasNewPixelBufferForItemTime:itemTime]) {
+            videoPB = [_output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
+        }
+        if (!videoPB) {
+            if (_lastOutput && (hostTime - _lastOutputHostTime) < 0.25) {
+                // 没有新帧：把上一帧再画一次，保持画面不闪
+                CGRect canvas = CGRectMake(0, 0, CVPixelBufferGetWidth(target), CVPixelBufferGetHeight(target));
+                CIImage *img = [self buildImageFromVideo:_lastOutput camera:NULL canvas:canvas];
+                [_ci render:img toCVPixelBuffer:target bounds:canvas colorSpace:_colorSpace];
+                return YES;
+            }
+            return NO;
+        }
+
+        const CGRect canvas = CGRectMake(0, 0, CVPixelBufferGetWidth(target), CVPixelBufferGetHeight(target));
+        // camera 传 NULL：目标就是摄像头缓冲本身，拿它当背景混合没有意义
+        CIImage *img = [self buildImageFromVideo:videoPB camera:NULL canvas:canvas];
+        [_ci render:img toCVPixelBuffer:target bounds:canvas colorSpace:_colorSpace];
+        CFRelease(videoPB);
+
+        _renderedTotal++;
+        _fpsCounter++;
+        double now = CACurrentMediaTime();
+        if (now - _fpsWindowStart >= 1.0) {
+            _fps = (double)_fpsCounter / (now - _fpsWindowStart);
+            _fpsCounter = 0;
+            _fpsWindowStart = now;
+        }
+        _lastPTS = itemTime;
+        _lastOutputHostTime = hostTime;
+        return YES;
+    }
+}
+
+- (CIImage *)buildImageFromVideo:(CVPixelBufferRef)videoPB
+                          camera:(CVPixelBufferRef)cameraPB
+                          canvas:(CGRect)canvas {
     OLSettings *st = [OLSettings shared];
     const float ds = [self effectiveDisturbance];
-    const CGRect canvas = CGRectMake(0, 0, (CGFloat)tw, (CGFloat)th);
 
     CIImage *img = [CIImage imageWithCVPixelBuffer:videoPB];
     img = OLFillToCanvas(img, canvas);
@@ -559,7 +672,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
 
     // 随机平滑位移抖动（一阶低通，避免生硬跳动）
     if (st.jitterStrength > 0.01f) {
-        CGFloat amp = (th / 720.0) * 9.0 * st.jitterStrength * (0.55 + ds);
+        CGFloat amp = (canvas.size.height / 720.0) * 9.0 * st.jitterStrength * (0.55 + ds);
         CGFloat dx = OLRand11() * amp;
         CGFloat dy = OLRand11() * amp;
         _jitter.x = _jitter.x * 0.74 + dx * 0.26;
@@ -585,11 +698,7 @@ static CIImage *OLCreateDustImage(CGFloat size) {
             img = [[alpha outputImage] imageByCompositingOverImage:cam];
         }
     }
-
-    CVPixelBufferRef out = OLDequeuePixelBuffer(&_pool, &_poolW, &_poolH, &_poolFmt, tw, th, fmt);
-    if (!out) return NULL;
-    [_ci render:img toCVPixelBuffer:out bounds:canvas colorSpace:_colorSpace];
-    return out;
+    return img;
 }
 
 - (CIImage *)applyEnhancementsToImage:(CIImage *)img canvas:(CGRect)canvas ds:(float)ds {

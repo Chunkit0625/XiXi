@@ -1,0 +1,409 @@
+//
+//  OLMaterialAudioSource.m
+//  xixi
+//
+//  流式音频源（边播边解）：
+//    不再把整条音轨解码进内存，只保留"当前位置前后约 20 秒"的窗口。
+//    解码器用 AVAssetReader 顺序读；需要向后跳（循环回到开头）时重建 reader。
+//    对外接口不变：fillSampleBuffer（AVCaptureAudioDataOutput 链路）
+//                  fillPCMBuffer（AVAudioEngine tap 链路）
+//
+
+#import "OLMaterialAudioSource.h"
+#import "OLCommon.h"
+
+static const double kOLWindowSeconds    = 20.0;   // 内存窗口长度
+static const double kOLPrefetchSeconds  = 2.0;    // 需求之外的预取余量
+
+@interface OLMaterialAudioSource () {
+    NSLock *_lock;
+
+    NSURL *_url;
+    AVAssetReader *_reader;
+    AVAssetReaderTrackOutput *_readerOut;
+
+    double _sr;                 // 源采样率
+    UInt32 _ch;                 // 源声道数
+    double _totalFrames;        // 探测到的总帧数（0 = 未知）
+    BOOL _eof;
+
+    NSMutableData *_win;        // float32 交织窗口
+    double _winStart;           // 窗口起始帧（绝对帧号）
+    BOOL _prepared;
+
+    uint32_t _noiseSeed;
+    float _noiseLP;
+}
+@end
+
+@implementation OLMaterialAudioSource
+
++ (instancetype)shared {
+    static OLMaterialAudioSource *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [OLMaterialAudioSource new]; });
+    return inst;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _lock = [NSLock new];
+        _win = [NSMutableData data];
+        _noiseSeed = 0x9E3779B9u;
+        _sr = 44100.0;
+        _ch = 2;
+    }
+    return self;
+}
+
+- (BOOL)isReady {
+    [_lock lock];
+    BOOL r = _prepared;
+    [_lock unlock];
+    return r;
+}
+
+- (double)sourceSampleRate { [_lock lock]; double v = _sr; [_lock unlock]; return v; }
+- (NSUInteger)sourceFrameCount { [_lock lock]; NSUInteger v = (NSUInteger)_totalFrames; [_lock unlock]; return v; }
+- (NSUInteger)sourceChannels { [_lock lock]; UInt32 v = _ch; [_lock unlock]; return v; }
+
+- (void)reset {
+    [_lock lock];
+    [self closeReaderLocked];
+    _prepared = NO;
+    _url = nil;
+    _totalFrames = 0;
+    _eof = NO;
+    [_win setLength:0];
+    _winStart = 0;
+    [_lock unlock];
+}
+
+- (void)loadURL:(NSURL *)url {
+    [_lock lock];
+    [self closeReaderLocked];
+    _url = url;
+    _prepared = NO;
+    _totalFrames = 0;
+    _eof = NO;
+    [_win setLength:0];
+    _winStart = 0;
+    [_lock unlock];
+
+    if (!url) return;
+
+    // 只探测轨道信息（采样率/声道），不解码
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+    if (tracks.count == 0) {
+        OLLog(@"audio: no audio track");
+        return;
+    }
+    AVAssetTrack *track = tracks.firstObject;
+    double rate = 44100.0;
+    UInt32 ch = 2;
+    NSArray *descs = track.formatDescriptions;
+    if (descs.count) {
+        const AudioStreamBasicDescription *asbd =
+            CMAudioFormatDescriptionGetStreamBasicDescription((__bridge CMFormatDescriptionRef)descs.firstObject);
+        if (asbd) {
+            if (asbd->mSampleRate > 0) rate = asbd->mSampleRate;
+            if (asbd->mChannelsPerFrame > 0) ch = MIN(asbd->mChannelsPerFrame, 2);
+        }
+    }
+
+    [_lock lock];
+    _sr = rate;
+    _ch = ch;
+    _prepared = YES;
+    [_lock unlock];
+    OLLog(@"audio stream ready: %.0fHz ch=%u (lazy decode)", rate, (unsigned)ch);
+}
+
+#pragma mark - AVAssetReader 管理
+
+- (void)closeReaderLocked {
+    if (_reader) { [_reader cancelReading]; _reader = nil; }
+    _readerOut = nil;
+}
+
+- (BOOL)openReaderFromFrameLocked:(double)startFrame {
+    [self closeReaderLocked];
+    if (!_url) return NO;
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:_url options:nil];
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+    if (tracks.count == 0) return NO;
+    AVAssetTrack *track = tracks.firstObject;
+
+    NSDictionary *settings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVLinearPCMBitDepthKey: @32,
+        AVLinearPCMIsFloatKey: @YES,
+        AVLinearPCMIsBigEndianKey: @NO,
+        AVLinearPCMIsNonInterleaved: @NO,
+        AVNumberOfChannelsKey: @(_ch),
+        AVSampleRateKey: @(_sr),
+    };
+
+    NSError *err = nil;
+    AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:&err];
+    if (!reader) { OLLog(@"audio reader fail: %@", err); return NO; }
+
+    if (startFrame > 1.0) {
+        CMTime start = CMTimeMakeWithSeconds(startFrame / _sr, 600);
+        reader.timeRange = CMTimeRangeMake(start, kCMTimePositiveInfinity);
+    }
+
+    AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:settings];
+    out.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:out]) return NO;
+    [reader addOutput:out];
+    if (![reader startReading]) { OLLog(@"audio reader start fail: %@", reader.error); return NO; }
+
+    _reader = reader;
+    _readerOut = out;
+    _eof = NO;
+    return YES;
+}
+
+- (void)appendLocked:(CMBlockBufferRef)block length:(size_t)len {
+    if (!len) return;
+    void *tmp = malloc(len);
+    if (!tmp) return;
+    if (CMBlockBufferCopyDataBytes(block, 0, len, tmp) == kCMBlockBufferNoErr) {
+        [_win appendBytes:tmp length:len];
+    }
+    free(tmp);
+}
+
+- (BOOL)ensureWindowCoversFrame:(double)needStart frames:(double)needFrames {
+    [_lock lock];
+
+    if (!_prepared || !_url) { [_lock unlock]; return NO; }
+
+    // 需要往回跳（循环回到开头）：重建 reader
+    if (needStart + 1.0 < _winStart) {
+        if (![self openReaderFromFrameLocked:needStart]) { [_lock unlock]; return NO; }
+        [_win setLength:0];
+        _winStart = needStart;
+    }
+
+    const double needEnd = needStart + needFrames + kOLPrefetchSeconds * _sr;
+    BOOL ok = YES;
+
+    while (_winStart + (_win.length / sizeof(float) / _ch) < needEnd) {
+        if (!_readerOut && ![self openReaderFromFrameLocked:_winStart + (_win.length / sizeof(float) / _ch)]) { ok = NO; break; }
+        if (_eof) { ok = NO; break; }
+
+        CMSampleBufferRef sb = [_readerOut copyNextSampleBuffer];
+        if (!sb) { _eof = YES; ok = NO; break; }
+
+        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sb);
+        if (block) {
+            size_t len = CMBlockBufferGetDataLength(block);
+            // 只接受完整帧
+            len -= len % (sizeof(float) * _ch);
+            [self appendLocked:block length:len];
+        }
+        CFRelease(sb);
+    }
+
+    // 窗口过大：丢弃前面已经用不到的部分
+    const double totalFrames = _win.length / sizeof(float) / _ch;
+    const double keepFrom = needStart - 0.5 * _sr;
+    if (totalFrames > kOLWindowSeconds * _sr && keepFrom > _winStart) {
+        const double dropFrames = keepFrom - _winStart;
+        const NSUInteger dropBytes = (NSUInteger)dropFrames * _ch * sizeof(float);
+        if (dropBytes < _win.length) {
+            [_win replaceBytesInRange:NSMakeRange(0, dropBytes) withBytes:NULL length:0];
+            _winStart += dropFrames;
+        }
+    }
+
+    [_lock unlock];
+    return ok || (_win.length > 0);
+}
+
+#pragma mark - 采样
+
+- (float)sampleAtFrameLocked:(double)absFrame channel:(UInt32)c {
+    const double totalFrames = _win.length / sizeof(float) / _ch;
+    if (totalFrames <= 0) return 0.0f;
+
+    double rel = absFrame - _winStart;
+    if (rel < 0) rel = 0;
+    if (rel > totalFrames - 2) rel = totalFrames - 2;
+    if (rel < 0) return 0.0f;
+
+    const float *src = (const float *)_win.bytes;
+    const NSUInteger i0 = (NSUInteger)rel;
+    const double frac = rel - (double)i0;
+    const UInt32 sc = (_ch > 0) ? MIN(c, _ch - 1) : 0;
+    const float a = src[i0 * _ch + sc];
+    const float b = src[(i0 + 1) * _ch + sc];
+    return a + (b - a) * (float)frac;
+}
+
+- (float)nextNoiseWithSeed:(uint32_t *)seed lp:(float *)lp {
+    *seed = (*seed * 1664525u) + 1013904223u;
+    float white = ((float)((*seed >> 9) & 0x7FFFFF) / 4194304.0f) - 1.0f;
+    *lp = (*lp * 0.88f) + (white * 0.12f);
+    return *lp;
+}
+
+#pragma mark - AVAudioPCMBuffer（AVAudioEngine tap）
+
+- (BOOL)fillPCMBuffer:(AVAudioPCMBuffer *)buffer
+         materialTime:(CMTime)materialTime
+              delayMs:(NSInteger)delayMs
+          noiseAmount:(float)noiseAmount {
+    if (!buffer || buffer.frameLength == 0) return NO;
+
+    AVAudioFormat *fmt = buffer.format;
+    const double outRate = fmt.sampleRate;
+    const UInt32 outCh = (UInt32)fmt.channelCount;
+    if (outRate <= 0 || outCh == 0) return NO;
+
+    double seconds = CMTimeGetSeconds(materialTime);
+    if (!isfinite(seconds)) seconds = 0;
+    seconds -= (double)delayMs / 1000.0;
+    if (seconds < 0) seconds = 0;
+
+    [_lock lock];
+    const double sr = _sr;
+    [_lock unlock];
+
+    const double startFrame = seconds * sr;
+    const double needFrames = (double)buffer.frameLength * (sr / outRate) + 2.0;
+    if (![self ensureWindowCoversFrame:startFrame frames:needFrames]) return NO;
+
+    const BOOL isFloat = (fmt.commonFormat == AVAudioPCMFormatFloat32);
+    const float noiseAmt = OLClamp(noiseAmount, 0, 1) * 0.09f;
+
+    [_lock lock];
+    uint32_t seed = _noiseSeed;
+    float lp = _noiseLP;
+    const double step = sr / outRate;
+
+    for (UInt32 c = 0; c < outCh; c++) {
+        if (isFloat) {
+            float *dst = buffer.floatChannelData ? buffer.floatChannelData[c] : NULL;
+            if (!dst) continue;
+            for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
+                float v = [self sampleAtFrameLocked:startFrame + i * step channel:c];
+                if (noiseAmt > 0.0f) v += noiseAmt * [self nextNoiseWithSeed:&seed lp:&lp];
+                dst[i] = OLClamp(v, -1.0f, 1.0f);
+            }
+        } else if (buffer.int16ChannelData) {
+            int16_t *dst = buffer.int16ChannelData[c];
+            if (!dst) continue;
+            for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
+                float v = [self sampleAtFrameLocked:startFrame + i * step channel:c];
+                if (noiseAmt > 0.0f) v += noiseAmt * [self nextNoiseWithSeed:&seed lp:&lp];
+                dst[i] = (int16_t)lrintf(OLClamp(v, -1.0f, 1.0f) * 32767.0f);
+            }
+        }
+    }
+    _noiseSeed = seed;
+    _noiseLP = lp;
+    [_lock unlock];
+    return YES;
+}
+
+#pragma mark - CMSampleBuffer（AVCaptureAudioDataOutput）
+
+- (BOOL)fillSampleBuffer:(CMSampleBufferRef)original
+            materialTime:(CMTime)materialTime
+               delayMs:(NSInteger)delayMs
+             noiseAmount:(float)noiseAmount
+               outBuffer:(CMSampleBufferRef *)outBuffer {
+    if (!original || !outBuffer) return NO;
+
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(original);
+    if (!fmt || CMFormatDescriptionGetMediaType(fmt) != kCMMediaType_Audio) return NO;
+    const AudioStreamBasicDescription *asbd =
+        CMAudioFormatDescriptionGetStreamBasicDescription((CMAudioFormatDescriptionRef)fmt);
+    if (!asbd || asbd->mBitsPerChannel == 0 || asbd->mSampleRate <= 0) return NO;
+
+    CMItemCount frames = CMSampleBufferGetNumSamples(original);
+    if (frames <= 0) return NO;
+
+    const BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    const BOOL nonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const UInt32 outCh = asbd->mChannelsPerFrame ? asbd->mChannelsPerFrame : 1;
+    const UInt32 bytesPerSample = asbd->mBitsPerChannel / 8;
+    if (bytesPerSample != 2 && bytesPerSample != 4) return NO;
+
+    double seconds = CMTimeGetSeconds(materialTime);
+    if (!isfinite(seconds)) seconds = 0;
+    seconds -= (double)delayMs / 1000.0;
+    if (seconds < 0) seconds = 0;
+
+    [_lock lock];
+    const double sr = _sr;
+    [_lock unlock];
+
+    const double startFrame = seconds * sr;
+    const double needFrames = (double)frames * (sr / asbd->mSampleRate) + 2.0;
+    if (![self ensureWindowCoversFrame:startFrame frames:needFrames]) return NO;
+
+    const size_t frameBytes = (size_t)frames * bytesPerSample;
+    const size_t totalBytes = frameBytes * outCh;
+    uint8_t *dst = (uint8_t *)calloc(1, totalBytes);
+    if (!dst) return NO;
+
+    const float noiseAmt = OLClamp(noiseAmount, 0, 1) * 0.09f;
+    const double step = sr / asbd->mSampleRate;
+
+    [_lock lock];
+    uint32_t seed = _noiseSeed;
+    float lp = _noiseLP;
+
+    for (UInt32 c = 0; c < outCh; c++) {
+        uint8_t *base = nonInterleaved ? (dst + (size_t)c * frameBytes) : dst;
+        for (CMItemCount i = 0; i < frames; i++) {
+            float v = [self sampleAtFrameLocked:startFrame + i * step channel:c];
+            if (noiseAmt > 0.0f) v += noiseAmt * [self nextNoiseWithSeed:&seed lp:&lp];
+            v = OLClamp(v, -1.0f, 1.0f);
+            const size_t offset = nonInterleaved ? ((size_t)i * bytesPerSample)
+                                                 : (((size_t)i * outCh + c) * bytesPerSample);
+            if (isFloat) {
+                *(float *)(base + offset) = v;
+            } else {
+                *(int16_t *)(base + offset) = (int16_t)lrintf(v * 32767.0f);
+            }
+        }
+    }
+    _noiseSeed = seed;
+    _noiseLP = lp;
+    [_lock unlock];
+
+    CMBlockBufferRef block = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, totalBytes,
+                                                     kCFAllocatorDefault, NULL, 0, totalBytes,
+                                                     kCMBlockBufferAssureMemoryNowFlag, &block);
+    if (st != kCMBlockBufferNoErr || !block) { free(dst); return NO; }
+    CMBlockBufferReplaceDataBytes(dst, block, 0, totalBytes);
+    free(dst);
+
+    CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeInvalid, kCMTimeInvalid};
+    CMSampleBufferGetSampleTimingInfo(original, 0, &timing);
+    if (!CMTIME_IS_VALID(timing.presentationTimeStamp)) {
+        timing.presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(original);
+    }
+    if (!CMTIME_IS_VALID(timing.duration)) {
+        timing.duration = CMTimeMake((int64_t)frames, (int32_t)asbd->mSampleRate);
+    }
+
+    CMSampleBufferRef out = NULL;
+    st = CMSampleBufferCreate(kCFAllocatorDefault, block, true, NULL, NULL, fmt,
+                              (CMItemCount)frames, 1, &timing, 0, NULL, &out);
+    CFRelease(block);
+    if (st != noErr || !out) return NO;
+
+    *outBuffer = out;
+    return YES;
+}
+
+@end

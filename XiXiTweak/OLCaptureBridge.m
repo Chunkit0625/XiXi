@@ -35,72 +35,83 @@ static void OLCopySampleAttachments(CMSampleBufferRef from, CMSampleBufferRef to
     free(values);
 }
 
-// format description 缓存：只在 宽×高×像素格式 变化时重建。
-// 崩溃根因就是每帧新建 + CFRelease 造成的重复释放，这里彻底绕开。
-static CMVideoFormatDescriptionRef gOLCachedFormat = NULL;
-static size_t gOLCachedW = 0, gOLCachedH = 0;
-static OSType gOLCachedPF = 0;
+// format description 缓存（多槽位）
+// 关键：热路径里**不做任何 CFRetain / CFRelease**，只在第一次见到某个
+// 「宽×高×像素格式」组合时创建一次，之后永远复用，永不释放。
+//
+// 为什么必须多槽位：预览通路走素材尺寸（718x1280），采集通路走摄像头尺寸
+// （1080x1920），两者交替出现。单槽位缓存会每帧 release+create 一次，
+// 一旦 CMSampleBufferCreateReadyWithImageBuffer 失败就会连带释放 format，
+// 我们随后再释放 → 二次释放 → 崩溃栈里那个 CFRelease trap。
+#define OL_FMT_SLOTS 4
+
+typedef struct {
+    size_t w;
+    size_t h;
+    OSType pf;
+    CMVideoFormatDescriptionRef fmt;
+} OLFmtSlot;
+
+static OLFmtSlot gOLFmtSlots[OL_FMT_SLOTS];
+static int gOLFmtCount = 0;
 static NSLock *gOLFormatLock = nil;
-
-static CMVideoFormatDescriptionRef OLCreateCachedFormatForBuffer(CVPixelBufferRef pb) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ gOLFormatLock = [NSLock new]; });
-
-    const size_t w = CVPixelBufferGetWidth(pb);
-    const size_t h = CVPixelBufferGetHeight(pb);
-    const OSType pf = CVPixelBufferGetPixelFormatType(pb);
-
-    [gOLFormatLock lock];
-    if (!gOLCachedFormat || gOLCachedW != w || gOLCachedH != h || gOLCachedPF != pf) {
-        if (gOLCachedFormat) {
-            CFRelease(gOLCachedFormat);
-            gOLCachedFormat = NULL;
-        }
-        CMVideoFormatDescriptionRef fresh = NULL;
-        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fresh) == noErr && fresh) {
-            gOLCachedFormat = fresh;
-            gOLCachedW = w;
-            gOLCachedH = h;
-            gOLCachedPF = pf;
-            OLLog(@"format cache: %zux%zu pf=%u", w, h, (unsigned)pf);
-        }
-    }
-    // 交出一份 +1 引用，调用方负责释放；缓存本身继续持有原引用
-    CMVideoFormatDescriptionRef out = gOLCachedFormat ? (CMVideoFormatDescriptionRef)CFRetain(gOLCachedFormat) : NULL;
-    [gOLFormatLock unlock];
-    return out;
-}
 
 CMSampleBufferRef OLCreateVideoSampleBuffer(CVPixelBufferRef pb,
                                             CMSampleBufferRef template,
                                             CMTime pts) {
     if (!pb) return NULL;
 
-    // 只要拿不到/造不出合法的 format 就直接放弃（调用方会透传原始帧）
-    CMVideoFormatDescriptionRef format = OLCreateCachedFormatForBuffer(pb);
-    if (!format) return NULL;
-
-    CMSampleTimingInfo timing;
-    timing.presentationTimeStamp = CMTIME_IS_VALID(pts) ? pts : kCMTimeZero;
-    timing.decodeTimeStamp = kCMTimeInvalid;
-    timing.duration = template ? CMSampleBufferGetDuration(template) : CMTimeMake(1, 30);
-    if (!CMTIME_IS_VALID(timing.duration) ||
-        CMTimeCompare(timing.duration, kCMTimeZero) < 0 ||
-        CMTimeCompare(timing.duration, kCMTimeZero) == 0) {
-        timing.duration = CMTimeMake(1, 30);
-    }
-    if (template) {
-        CMTime dts = CMSampleBufferGetDecodeTimeStamp(template);
-        if (CMTIME_IS_VALID(dts)) timing.decodeTimeStamp = dts;
-    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gOLFormatLock = [NSLock new]; });
 
     CMSampleBufferRef sb = NULL;
-    OSStatus status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, format,
-                                                               &timing, &sb);
-    // 只释放我们自己 retain 的那一份，缓存里的引用不受影响
-    CFRelease(format);
-    if (status != noErr || !sb) return NULL;
+    [gOLFormatLock lock];
 
+    const size_t w = CVPixelBufferGetWidth(pb);
+    const size_t h = CVPixelBufferGetHeight(pb);
+    const OSType pf = CVPixelBufferGetPixelFormatType(pb);
+
+    CMVideoFormatDescriptionRef fmt = NULL;
+    for (int i = 0; i < gOLFmtCount; i++) {
+        if (gOLFmtSlots[i].w == w && gOLFmtSlots[i].h == h && gOLFmtSlots[i].pf == pf) {
+            fmt = gOLFmtSlots[i].fmt;
+            break;
+        }
+    }
+    if (!fmt && gOLFmtCount < OL_FMT_SLOTS) {
+        CMVideoFormatDescriptionRef fresh = NULL;
+        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fresh) == noErr && fresh) {
+            gOLFmtSlots[gOLFmtCount].w = w;
+            gOLFmtSlots[gOLFmtCount].h = h;
+            gOLFmtSlots[gOLFmtCount].pf = pf;
+            gOLFmtSlots[gOLFmtCount].fmt = fresh;
+            gOLFmtCount++;
+            fmt = fresh;
+            OLLog(@"format slot[%d]: %zux%zu pf=%u", gOLFmtCount - 1, w, h, (unsigned)pf);
+        }
+    }
+
+    if (fmt) {
+        CMSampleTimingInfo timing;
+        timing.presentationTimeStamp = CMTIME_IS_VALID(pts) ? pts : kCMTimeZero;
+        timing.decodeTimeStamp = kCMTimeInvalid;
+        timing.duration = template ? CMSampleBufferGetDuration(template) : CMTimeMake(1, 30);
+        if (!CMTIME_IS_VALID(timing.duration) ||
+            CMTimeCompare(timing.duration, kCMTimeZero) < 0 ||
+            CMTimeCompare(timing.duration, kCMTimeZero) == 0) {
+            timing.duration = CMTimeMake(1, 30);
+        }
+        if (template) {
+            CMTime dts = CMSampleBufferGetDecodeTimeStamp(template);
+            if (CMTIME_IS_VALID(dts)) timing.decodeTimeStamp = dts;
+        }
+        OSStatus status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb,
+                                                                   fmt, &timing, &sb);
+        if (status != noErr) sb = NULL;     // 失败就透传原始帧，不释放任何东西
+    }
+    [gOLFormatLock unlock];
+
+    if (!sb) return NULL;
     OLCopySampleAttachments(template, sb);
     return sb;
 }
@@ -124,32 +135,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 @property (nonatomic, assign) NSInteger kind;   // 0 = 视频, 1 = 音频
 @end
 
-@implementation OLCaptureProxy {
-    // 最近交出去的 3 块 buffer：TikTok 是异步消费的，不能一交出去就释放
-    CMSampleBufferRef _parked[3];
-    int _parkedIdx;
-}
-
-- (void)dealloc {
-    for (int i = 0; i < 3; i++) {
-        if (_parked[i]) { CFRelease(_parked[i]); _parked[i] = NULL; }
-    }
-}
-
-- (void)retireOldestIfNeeded {
-    CMSampleBufferRef old = _parked[_parkedIdx];
-    if (old) {
-        CFRelease(old);
-        _parked[_parkedIdx] = NULL;
-    }
-}
-
-- (void)parkReplacement:(CMSampleBufferRef)sb {
-    if (!sb) return;
-    _parked[_parkedIdx] = (CMSampleBufferRef)CFRetain(sb);   // 3 帧后再由 retire 释放
-    _parkedIdx = (_parkedIdx + 1) % 3;
-    CFRelease(sb);                                           // 丢掉我们创建时的那份引用
-}
+@implementation OLCaptureProxy
 
 - (CMSampleBufferRef)replacementForBuffer:(CMSampleBufferRef)sampleBuffer {
     OLSettings *st = [OLSettings shared];
@@ -164,10 +150,11 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         // 时间戳一律沿用 TikTok 这一帧的 PTS：
         // 我们复用上一帧时 PTS 不会重复/倒退，编码器不会因为时序错乱报错
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        CMTime unusedPTS = kCMTimeInvalid;   // 头文件声明为非空，这里给个占位避免 -Wnonnull
         CVPixelBufferRef processed = [[OLMaterialProcessor shared]
                                       copyProcessedFrameAtHostTime:CACurrentMediaTime()
                                                       cameraBuffer:camera
-                                                            outPTS:NULL];
+                                                            outPTS:&unusedPTS];
         if (!processed) return NULL;
 
         CMSampleBufferRef out = OLCreateVideoSampleBuffer(processed, sampleBuffer, pts);
@@ -181,22 +168,46 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     }
 
     // 音频：只有「声音替换」或「音频噪声」开启时才接管
-    if (!st.audioEnabled) return NULL;
-    if (!st.replaceAudio && !st.audioNoise) return NULL;
+    if (!st.audioEnabled || (!st.replaceAudio && !st.audioNoise)) {
+        [[OLCaptureBridge shared] noteAudioSampleBuffer:NO];
+        return NULL;
+    }
 
     CMTime materialTime = [[OLMaterialProcessor shared] currentTime];
     if (![[OLMaterialProcessor shared] isLive]) materialTime = kCMTimeZero;
 
     float noise = st.audioNoise ? MAX(0.15f, st.disturbanceStrength) : 0.0f;
     CMSampleBufferRef out = NULL;
-    if ([[OLMaterialAudioSource shared] fillSampleBuffer:sampleBuffer
-                                            materialTime:materialTime
-                                                 delayMs:st.audioDelayMs
-                                             noiseAmount:noise
-                                               outBuffer:&out]) {
-        return out;
+    BOOL ok = [[OLMaterialAudioSource shared] fillSampleBuffer:sampleBuffer
+                                                  materialTime:materialTime
+                                                       delayMs:st.audioDelayMs
+                                                   noiseAmount:noise
+                                                     outBuffer:&out];
+    [[OLCaptureBridge shared] noteAudioSampleBuffer:ok];
+    return ok ? out : NULL;
+}
+
+// 就地改写摄像头那一帧的像素内容：
+// 不新建 CMSampleBuffer、不新建 CVPixelBuffer、不做任何 retain/release，
+// 因此不存在"所有权被 VESDK 接管"导致的二次释放问题。
+- (BOOL)patchVideoBufferInPlace:(CMSampleBufferRef)sampleBuffer {
+    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pb) return NO;
+    CGSize size = CGSizeMake((CGFloat)CVPixelBufferGetWidth(pb), (CGFloat)CVPixelBufferGetHeight(pb));
+    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
+        [[OLCaptureBridge shared] notePatchResult:NO lockFailed:YES size:size];
+        return NO;
     }
-    return NULL;
+    BOOL ok = NO;
+    @try {
+        ok = [[OLMaterialProcessor shared] renderIntoTarget:pb hostTime:CACurrentMediaTime()];
+    } @catch (NSException *e) {
+        OLLog(@"renderIntoTarget exception: %@", e.reason);
+        ok = NO;
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    [[OLCaptureBridge shared] notePatchResult:ok lockFailed:NO size:size];
+    return ok;
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output
@@ -205,9 +216,20 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     id target = self.target;
     if (!target) return;
 
-    // 先回收 3 帧之前交出去的那块，保证字节飞（VESDK 异步消费）时内存还在
-    [self retireOldestIfNeeded];
+    // 视频：就地改写像素，然后把**原始** sample buffer 原样转发。
+    // 对象所有权始终在 TikTok 手里，不存在重复释放的可能。
+    if (self.kind == 0) {
+        [[OLCaptureBridge shared] noteVideoFrame];
+        [self patchVideoBufferInPlace:sampleBuffer];
+        if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
+            [(id<AVCaptureVideoDataOutputSampleBufferDelegate>)target captureOutput:output
+                                                             didOutputSampleBuffer:sampleBuffer
+                                                                    fromConnection:connection];
+        }
+        return;
+    }
 
+    // 音频：仍然换 sample buffer（这条链没有"接管释放"行为）
     CMSampleBufferRef replacement = [self replacementForBuffer:sampleBuffer];
     if (replacement) {
         if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
@@ -215,7 +237,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                                                              didOutputSampleBuffer:replacement
                                                                     fromConnection:connection];
         }
-        [self parkReplacement:replacement];   // 延迟 3 帧再释放，不再立即 CFRelease
+        CFRelease(replacement);
         return;
     }
     if ([target respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
@@ -246,6 +268,22 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     NSMutableDictionary<NSString *, OLCaptureProxy *> *_proxies;
     NSInteger _failCount;
     CFAbsoluteTime _pauseUntil;
+
+    // 诊断计数（面板里实时显示，用来判断"开播那条链路有没有经过我们"）
+    NSUInteger _videoFrames;
+    NSUInteger _patchOK;
+    NSUInteger _patchFail;
+    NSUInteger _lockFail;
+    size_t _lastPatchW, _lastPatchH;
+    NSMutableSet<NSString *> *_delegateNames;
+
+    // 音频诊断
+    NSUInteger _audioFrames;
+    NSUInteger _audioOK;
+    NSUInteger _audioSkipped;
+    NSUInteger _tapInstalls;
+    NSUInteger _audioSBFrames;
+    NSUInteger _audioSBOK;
 }
 @end
 
@@ -261,9 +299,70 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 - (instancetype)init {
     if ((self = [super init])) {
         _proxies = [NSMutableDictionary dictionary];
+        _delegateNames = [NSMutableSet set];
         _pixelFormat = (OSType)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     }
     return self;
+}
+
+- (NSString *)diagnostics {
+    @synchronized (self) {
+        return [NSString stringWithFormat:
+                @"帧=%lu 补丁=%lu/%lu 锁失败=%lu 最近=%zux%zu\n"
+                 "音频: tap注册=%lu tap帧=%lu 替换=%lu 跳过=%lu | 采集帧=%lu 替换=%lu\n"
+                 "delegate=%@",
+                (unsigned long)_videoFrames,
+                (unsigned long)_patchOK,
+                (unsigned long)_patchFail,
+                (unsigned long)_lockFail,
+                _lastPatchW, _lastPatchH,
+                (unsigned long)_tapInstalls,
+                (unsigned long)_audioFrames,
+                (unsigned long)_audioOK,
+                (unsigned long)_audioSkipped,
+                (unsigned long)_audioSBFrames,
+                (unsigned long)_audioSBOK,
+                _delegateNames.count ? [_delegateNames.allObjects componentsJoinedByString:@","] : @"-"];
+    }
+}
+
+- (void)noteTapInstall {
+    @synchronized (self) { _tapInstalls++; }
+}
+
+- (void)noteAudioFrame:(BOOL)replaced {
+    @synchronized (self) {
+        _audioFrames++;
+        if (replaced) _audioOK++;
+    }
+}
+
+- (void)noteAudioFrameSkipped {
+    @synchronized (self) { _audioSkipped++; }
+}
+
+- (void)noteAudioSampleBuffer:(BOOL)replaced {
+    @synchronized (self) {
+        _audioSBFrames++;
+        if (replaced) _audioSBOK++;
+    }
+}
+
+- (void)noteDelegateName:(NSString *)name {
+    if (!name) return;
+    @synchronized (self) { [_delegateNames addObject:name]; }
+}
+
+- (void)noteVideoFrame {
+    @synchronized (self) { _videoFrames++; }
+}
+
+- (void)notePatchResult:(BOOL)ok lockFailed:(BOOL)lockFailed size:(CGSize)size {
+    @synchronized (self) {
+        if (lockFailed) _lockFail++;
+        else if (ok) { _patchOK++; _lastPatchW = (size_t)size.width; _lastPatchH = (size_t)size.height; }
+        else _patchFail++;
+    }
 }
 
 - (OSType)capturePixelFormat { return _pixelFormat; }
@@ -307,6 +406,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         proxy.target = delegate;
         proxy.kind = kind;
         _proxies[key] = proxy;
+        [self noteDelegateName:NSStringFromClass([delegate class])];
         return proxy;
     }
 }
@@ -332,6 +432,12 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     OLExchangeInstanceMethods([AVCaptureSession class],
                               @selector(stopRunning),
                               @selector(olb_stopRunning));
+
+    // 直播的麦克风多半走 AVAudioEngine 输入 tap，而不是 AVCaptureAudioDataOutput。
+    // 拦 tap 的 block，把素材音频就地写进回调 buffer（不动任何对象所有权）。
+    OLExchangeInstanceMethods([AVAudioInputNode class],
+                              @selector(installTapOnBus:bufferSize:format:block:),
+                              @selector(olb_installTapOnBus:bufferSize:format:block:));
 
     OLLog(@"capture bridge installed");
 }
@@ -376,6 +482,46 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 - (void)olb_stopRunning {
     [self olb_stopRunning];
     [[OLPreviewOverlay shared] refresh];
+}
+
+@end
+
+#pragma mark - AVAudioEngine 输入 tap 拦截（直播麦克风走这条路）
+
+@implementation AVAudioInputNode (OLTapHook)
+
+- (void)olb_installTapOnBus:(AVAudioNodeBus)bus
+                 bufferSize:(AVAudioFrameCount)bufferSize
+                     format:(AVAudioFormat *)format
+                      block:(AVAudioNodeTapBlock)block {
+    [[OLCaptureBridge shared] noteTapInstall];
+
+    if (!block) {
+        [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:block];
+        return;
+    }
+
+    // 永远包一层：开不开关、哪个时刻开，都在回调里现场判断，
+    // 免得"开播后才打开声音替换"时 tap 没被包到。
+    AVAudioNodeTapBlock wrapped = ^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+        OLSettings *s = [OLSettings shared];
+        if (s.audioEnabled && (s.replaceAudio || s.audioNoise) && buffer.frameLength > 0) {
+            float noise = s.audioNoise ? MAX(0.15f, s.disturbanceStrength) : 0.0f;
+            BOOL ok = [[OLMaterialAudioSource shared] fillPCMBuffer:buffer
+                                                      materialTime:[[OLMaterialProcessor shared] currentTime]
+                                                           delayMs:s.audioDelayMs
+                                                       noiseAmount:noise];
+            [[OLCaptureBridge shared] noteAudioFrame:ok];
+        } else {
+            [[OLCaptureBridge shared] noteAudioFrameSkipped];
+        }
+        if (block) block(buffer, when);
+    };
+
+    OLLog(@"tap hooked on input node (bus %u, %u frames, %.0fHz ch=%u)",
+          (unsigned)bus, (unsigned)bufferSize,
+          format.sampleRate, (unsigned)format.channelCount);
+    [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:wrapped];
 }
 
 @end
