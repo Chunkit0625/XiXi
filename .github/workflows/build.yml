@@ -7,7 +7,10 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
+    # 关键修复：macos-13 已于 2025-12-04 退役、macos-14 于 2026-11-02 退役。
+    # 退役 label 不会报错，只会无限排队（24h 后自动取消），这正是之前卡住的原因。
+    # 改用当前受支持的 macos-15（arm64），可用 macos-latest（macos-26）替代。
+    runs-on: macos-15
     timeout-minutes: 40
 
     steps:
@@ -20,6 +23,8 @@ jobs:
           export THEOS=$HOME/theos
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
           git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          # $THEOS/sdks 可能是 symlink，先移除再复制，避免 cp 落到错误位置
+          rm -rf "$THEOS/sdks"
           mkdir -p "$THEOS/sdks"
           cp -R "$RUNNER_TEMP"/sdks/iPhoneOS*.sdk "$THEOS/sdks/" || true
           ls "$THEOS/sdks"
@@ -38,23 +43,31 @@ jobs:
         run: |
           set -e
           export PATH="$THEOS/bin:$PATH"
-          SDK=$(ls "$THEOS/sdks" | sort -V | tail -n1 | sed 's/^iPhoneOS//; s/\.sdk$//')
-          echo "SDK=$SDK"
-          if ! make clean all TARGET=iphone:clang:$SDK:15.0; then
+
+          SDK_DIR=$(find "$THEOS/sdks" -maxdepth 1 -type d -name 'iPhoneOS*.sdk' | sort -V | tail -n1)
+          [ -n "$SDK_DIR" ] || { echo "未找到 iPhoneOS SDK"; exit 1; }
+          SDK_NAME=$(basename "$SDK_DIR")
+          SDK_VER=${SDK_NAME#iPhoneOS}; SDK_VER=${SDK_VER%.sdk}
+          echo "SDK_VER=$SDK_VER"
+
+          if ! make clean all TARGET=iphone:clang:$SDK_VER:15.0; then
             echo "== 双架构失败，回退只编 arm64 =="
-            make clean all TARGET=iphone:clang:$SDK:15.0 ARCHS=arm64
+            make clean all TARGET=iphone:clang:$SDK_VER:15.0 ARCHS=arm64
           fi
 
-          DL=".theos/obj/xixi.dylib"
-          [ -f "$DL" ] || DL=$(find .theos -name 'xixi.dylib' | head -n1)
-          [ -f "$DL" ] || DL=$(find .theos -name '*.dylib' -not -path '*/arm*' | head -n1)
-          echo "dylib: $DL"
+          DL=$(find . -type f -name 'xixi.dylib' | head -n1)
+          [ -n "$DL" ] || { echo "未找到 xixi.dylib 产物"; exit 1; }
 
           mkdir -p "$GITHUB_WORKSPACE/out"
           cp "$DL" "$GITHUB_WORKSPACE/out/xixi.dylib"
+          echo "---- 架构 ----"
+          lipo -info "$GITHUB_WORKSPACE/out/xixi.dylib" || true
           echo "---- 依赖检查 ----"
           otool -L "$GITHUB_WORKSPACE/out/xixi.dylib"
-          lipo -info "$GITHUB_WORKSPACE/out/xixi.dylib" || true
+          if otool -L "$GITHUB_WORKSPACE/out/xixi.dylib" | grep -Ei 'CydiaSubstrate|libsubstrate|libswiftCore'; then
+            echo "错误：dylib 含外部依赖，终止发布"
+            exit 1
+          fi
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
