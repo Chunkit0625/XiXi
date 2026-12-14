@@ -7,10 +7,12 @@ on:
 
 jobs:
   build:
-    # 关键修复：macos-13 已于 2025-12-04 退役、macos-14 于 2026-11-02 退役。
-    # 退役 label 不会报错，只会无限排队（24h 后自动取消），这正是之前卡住的原因。
-    # 改用当前受支持的 macos-15（arm64），可用 macos-latest（macos-26）替代。
-    runs-on: macos-15
+    # macos-13/14 已退役（退役 label 会无限排队、24h 后自动取消）。
+    # 不用 macos-15(arm64)：GitHub 当前 arm64 容量紧张，会报
+    # "job was not acquired by Runner of type hosted" 并失败。
+    # 用 Intel runner：编译 iOS arm64/arm64e dylib 是交叉编译，
+    # 在 Intel Mac 上产物与 arm64 机器完全相同，但排队少得多。
+    runs-on: macos-15-intel
     timeout-minutes: 40
 
     steps:
