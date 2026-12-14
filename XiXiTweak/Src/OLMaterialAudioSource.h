@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -51,6 +52,17 @@ NS_ASSUME_NONNULL_BEGIN
          materialTime:(CMTime)materialTime
               delayMs:(NSInteger)delayMs
           noiseAmount:(float)noiseAmount;
+
+/**
+ 就地填写裸 AudioUnitRender 回调给的 AudioBufferList（dayu 式底层数字注入）。
+ 素材音频按 asbd 指定的采样率/声道/位深/交织方式写进每个 buffer，
+ 覆盖麦克风采集数据；不涉及任何对象所有权。
+ */
+- (BOOL)fillAudioBufferList:(AudioBufferList *)ioData
+                       asbd:(const AudioStreamBasicDescription *)asbd
+               materialTime:(CMTime)materialTime
+                    delayMs:(NSInteger)delayMs
+                noiseAmount:(float)noiseAmount;
 
 @end
 
