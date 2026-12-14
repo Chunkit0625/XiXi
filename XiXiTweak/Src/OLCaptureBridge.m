@@ -145,15 +145,44 @@ CMSampleBufferRef OLCreateVideoSampleBuffer(CVPixelBufferRef pb,
 
 #pragma mark - 代理
 
-// 交换两个实例方法实现（不使用 substrate，保证 dylib 无外部依赖）
-static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) {
-    Method m1 = class_getInstanceMethod(cls, original);
-    Method m2 = class_getInstanceMethod(cls, replacement);
-    if (m1 && m2) {
-        method_exchangeImplementations(m1, m2);
-    } else {
-        OLLog(@"swizzle skipped: %@ %@", NSStringFromClass(cls), NSStringFromSelector(original));
+// ---- 底层 hook 基础设施 --------------------------------------------------
+// 采用与 dayu 一致的 method_setImplementation 方案：直接改写目标 selector 的 IMP，
+// 并把原始 IMP 存进全局槽位；category 实现里通过原始 IMP 的函数指针回调。
+//
+// 相比 method_exchangeImplementations：
+//   1. 不在两个 selector 之间做"成对交换"，只动目标 selector 一个槽位，痕迹更小；
+//   2. 回调走 IMP 函数指针直调，不经过 objc_msgSend 二次分发；
+//   3. 原实现指针集中保存，便于统一做幂等/自检。
+//
+// 说明：dlsym 在这里用不上——它只能定位导出的 C 符号（如 AudioUnitRender），
+// Objective-C 方法不是 C 符号，取原实现的正确做法是 method_getImplementation。
+// 若将来要 hook AudioUnitRender 一类 C 函数做 interpose，再引入 dlsym/fishhook。
+static IMP gOriginVideoSetDelegate      = NULL;  // AVCaptureVideoDataOutput setSampleBufferDelegate:queue:
+static IMP gOriginVideoSetVideoSettings = NULL;  // AVCaptureVideoDataOutput setVideoSettings:
+static IMP gOriginAudioSetDelegate      = NULL;  // AVCaptureAudioDataOutput  setSampleBufferDelegate:queue:
+static IMP gOriginSessionStartRunning   = NULL;  // AVCaptureSession startRunning
+static IMP gOriginSessionStopRunning    = NULL;  // AVCaptureSession stopRunning
+static IMP gOriginAudioInstallTap       = NULL;  // AVAudioInputNode installTapOnBus:...
+
+// 取 category 里 olb_ 方法的 IMP，作为替换用的新实现。
+static IMP OLCategoryImplementation(Class cls, SEL sel) {
+    Method m = class_getInstanceMethod(cls, sel);
+    return m ? method_getImplementation(m) : NULL;
+}
+
+// 用 newIMP 覆盖 cls 上 sel 的实现，同时把原实现存入 originSlot。
+// 幂等：originSlot 已有值或原实现就是 newIMP 时跳过，防止重复安装把
+// 我们自己的 IMP 当成"原实现"存回去造成递归。
+static void OLReplaceImplementation(Class cls, SEL sel, IMP newIMP, IMP *originSlot) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || !newIMP || !originSlot) {
+        OLLog(@"hook skipped: %@ %@", NSStringFromClass(cls), NSStringFromSelector(sel));
+        return;
     }
+    IMP origin = method_getImplementation(m);
+    if (*originSlot || origin == newIMP) return;   // 已安装 / 防止自替换
+    *originSlot = origin;
+    method_setImplementation(m, newIMP);
 }
 
 @interface OLCaptureProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate,
@@ -458,27 +487,40 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
         _installed = YES;
     }
 
-    OLExchangeInstanceMethods([AVCaptureVideoDataOutput class],
-                              @selector(setSampleBufferDelegate:queue:),
-                              @selector(olb_setSampleBufferDelegate:queue:));
-    OLExchangeInstanceMethods([AVCaptureVideoDataOutput class],
-                              @selector(setVideoSettings:),
-                              @selector(olb_setVideoSettings:));
-    OLExchangeInstanceMethods([AVCaptureAudioDataOutput class],
-                              @selector(setSampleBufferDelegate:queue:),
-                              @selector(olb_setSampleBufferDelegate:queue:));
-    OLExchangeInstanceMethods([AVCaptureSession class],
-                              @selector(startRunning),
-                              @selector(olb_startRunning));
-    OLExchangeInstanceMethods([AVCaptureSession class],
-                              @selector(stopRunning),
-                              @selector(olb_stopRunning));
+    // 视频 delegate：目标 selector 的 IMP 直接换成我们的 olb_ 实现。
+    OLReplaceImplementation([AVCaptureVideoDataOutput class],
+                            @selector(setSampleBufferDelegate:queue:),
+                            OLCategoryImplementation([AVCaptureVideoDataOutput class],
+                                                     @selector(olb_setSampleBufferDelegate:queue:)),
+                            &gOriginVideoSetDelegate);
+    OLReplaceImplementation([AVCaptureVideoDataOutput class],
+                            @selector(setVideoSettings:),
+                            OLCategoryImplementation([AVCaptureVideoDataOutput class],
+                                                     @selector(olb_setVideoSettings:)),
+                            &gOriginVideoSetVideoSettings);
+    OLReplaceImplementation([AVCaptureAudioDataOutput class],
+                            @selector(setSampleBufferDelegate:queue:),
+                            OLCategoryImplementation([AVCaptureAudioDataOutput class],
+                                                     @selector(olb_setSampleBufferDelegate:queue:)),
+                            &gOriginAudioSetDelegate);
+    OLReplaceImplementation([AVCaptureSession class],
+                            @selector(startRunning),
+                            OLCategoryImplementation([AVCaptureSession class],
+                                                     @selector(olb_startRunning)),
+                            &gOriginSessionStartRunning);
+    OLReplaceImplementation([AVCaptureSession class],
+                            @selector(stopRunning),
+                            OLCategoryImplementation([AVCaptureSession class],
+                                                     @selector(olb_stopRunning)),
+                            &gOriginSessionStopRunning);
 
     // 直播的麦克风多半走 AVAudioEngine 输入 tap，而不是 AVCaptureAudioDataOutput。
     // 拦 tap 的 block，把素材音频就地写进回调 buffer（不动任何对象所有权）。
-    OLExchangeInstanceMethods([AVAudioInputNode class],
-                              @selector(installTapOnBus:bufferSize:format:block:),
-                              @selector(olb_installTapOnBus:bufferSize:format:block:));
+    OLReplaceImplementation([AVAudioInputNode class],
+                            @selector(installTapOnBus:bufferSize:format:block:),
+                            OLCategoryImplementation([AVAudioInputNode class],
+                                                     @selector(olb_installTapOnBus:bufferSize:format:block:)),
+                            &gOriginAudioInstallTap);
 
     OLLog(@"capture bridge installed");
 }
@@ -492,13 +534,15 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 - (void)olb_setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate
                               queue:(dispatch_queue_t)queue {
     id proxy = delegate ? [[OLCaptureBridge shared] proxyForDelegate:delegate kind:0] : nil;
-    [self olb_setSampleBufferDelegate:proxy queue:queue];   // 交换后 = 原始实现
+    void (*orig)(id, SEL, id, dispatch_queue_t) = (void (*)(id, SEL, id, dispatch_queue_t))gOriginVideoSetDelegate;
+    if (orig) orig(self, _cmd, proxy, queue);
 }
 
 - (void)olb_setVideoSettings:(NSDictionary *)videoSettings {
     NSNumber *format = videoSettings[(id)kCVPixelBufferPixelFormatTypeKey];
     if (format) [[OLCaptureBridge shared] noteCapturePixelFormat:(OSType)format.unsignedIntValue];
-    [self olb_setVideoSettings:videoSettings];
+    void (*orig)(id, SEL, NSDictionary *) = (void (*)(id, SEL, NSDictionary *))gOriginVideoSetVideoSettings;
+    if (orig) orig(self, _cmd, videoSettings);
 }
 
 @end
@@ -508,7 +552,8 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 - (void)olb_setSampleBufferDelegate:(id<AVCaptureAudioDataOutputSampleBufferDelegate>)delegate
                               queue:(dispatch_queue_t)queue {
     id proxy = delegate ? [[OLCaptureBridge shared] proxyForDelegate:delegate kind:1] : nil;
-    [self olb_setSampleBufferDelegate:proxy queue:queue];
+    void (*orig)(id, SEL, id, dispatch_queue_t) = (void (*)(id, SEL, id, dispatch_queue_t))gOriginAudioSetDelegate;
+    if (orig) orig(self, _cmd, proxy, queue);
 }
 
 @end
@@ -516,12 +561,14 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
 @implementation AVCaptureSession (OLBridge)
 
 - (void)olb_startRunning {
-    [self olb_startRunning];
+    void (*orig)(id, SEL) = (void (*)(id, SEL))gOriginSessionStartRunning;
+    if (orig) orig(self, _cmd);
     [[OLPreviewOverlay shared] refresh];
 }
 
 - (void)olb_stopRunning {
-    [self olb_stopRunning];
+    void (*orig)(id, SEL) = (void (*)(id, SEL))gOriginSessionStopRunning;
+    if (orig) orig(self, _cmd);
     [[OLPreviewOverlay shared] refresh];
 }
 
@@ -537,8 +584,11 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
                       block:(AVAudioNodeTapBlock)block {
     [[OLCaptureBridge shared] noteTapInstall];
 
+    typedef void (*OLInstallTapIMP)(id, SEL, AVAudioNodeBus, AVAudioFrameCount, AVAudioFormat *, AVAudioNodeTapBlock);
+    OLInstallTapIMP orig = (OLInstallTapIMP)gOriginAudioInstallTap;
+
     if (!block) {
-        [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:block];
+        if (orig) orig(self, _cmd, bus, bufferSize, format, block);
         return;
     }
 
@@ -562,7 +612,7 @@ static void OLExchangeInstanceMethods(Class cls, SEL original, SEL replacement) 
     OLLog(@"tap hooked on input node (bus %u, %u frames, %.0fHz ch=%u)",
           (unsigned)bus, (unsigned)bufferSize,
           format.sampleRate, (unsigned)format.channelCount);
-    [self olb_installTapOnBus:bus bufferSize:bufferSize format:format block:wrapped];
+    if (orig) orig(self, _cmd, bus, bufferSize, format, wrapped);
 }
 
 @end

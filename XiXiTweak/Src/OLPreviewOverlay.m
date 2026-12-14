@@ -151,8 +151,12 @@
 
 @implementation AVCaptureVideoPreviewLayer (OLBridge)
 
+// 保存 setSession: 的原始 IMP（method_setImplementation 方案）
+static IMP gOriginPreviewSetSession = NULL;
+
 - (void)olb_setSession:(AVCaptureSession *)session {
-    [self olb_setSession:session];
+    void (*orig)(id, SEL, AVCaptureSession *) = (void (*)(id, SEL, AVCaptureSession *))gOriginPreviewSetSession;
+    if (orig) orig(self, _cmd, session);
     if (session) {
         [[OLPreviewOverlay shared] attachToPreviewLayer:self];
     } else {
@@ -166,12 +170,15 @@
 void OLInstallPreviewHook(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        Method original = class_getInstanceMethod([AVCaptureVideoPreviewLayer class],
-                                                  @selector(setSession:));
-        Method replacement = class_getInstanceMethod([AVCaptureVideoPreviewLayer class],
-                                                     @selector(olb_setSession:));
-        if (original && replacement) {
-            method_exchangeImplementations(original, replacement);
+        Class cls = [AVCaptureVideoPreviewLayer class];
+        Method original = class_getInstanceMethod(cls, @selector(setSession:));
+        Method replacement = class_getInstanceMethod(cls, @selector(olb_setSession:));
+        if (original && replacement && !gOriginPreviewSetSession) {
+            IMP newIMP = method_getImplementation(replacement);
+            IMP origin = method_getImplementation(original);
+            if (origin == newIMP) return;             // 防止自替换
+            gOriginPreviewSetSession = origin;
+            method_setImplementation(original, newIMP);
             OLLog(@"preview hook installed");
         }
     });
