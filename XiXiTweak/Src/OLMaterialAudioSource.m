@@ -406,4 +406,83 @@ static const double kOLPrefetchSeconds  = 2.0;    // 需求之外的预取余量
     return YES;
 }
 
+#pragma mark - AudioBufferList（裸 AudioUnitRender dayu 式底层注入）
+
+- (BOOL)fillAudioBufferList:(AudioBufferList *)ioData
+                       asbd:(const AudioStreamBasicDescription *)asbd
+               materialTime:(CMTime)materialTime
+                    delayMs:(NSInteger)delayMs
+                noiseAmount:(float)noiseAmount {
+    if (!ioData || !asbd) return NO;
+
+    const double outRate = asbd->mSampleRate;
+    const UInt32 outCh = asbd->mChannelsPerFrame ? asbd->mChannelsPerFrame : 1;
+    const UInt32 bytesPerSample = asbd->mBitsPerChannel / 8;
+    if (outRate <= 0 || bytesPerSample != 2 && bytesPerSample != 4) return NO;
+
+    const BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    const BOOL nonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+
+    // 从 buffer 的实际字节数推出帧数（AudioUnitRender 之前系统已填好 mDataByteSize）
+    UInt32 frames = 0;
+    for (UInt32 b = 0; b < ioData->mNumberBuffers; b++) {
+        UInt32 bch = nonInterleaved ? 1 : outCh;
+        if (bch == 0) bch = 1;
+        UInt32 f = ioData->mBuffers[b].mDataByteSize / (bch * bytesPerSample);
+        if (f > frames) frames = f;
+    }
+    if (frames == 0) {
+        // 某些 unit 在 render 前 mDataByteSize 为容量，若仍为 0 则放弃
+        return NO;
+    }
+
+    double seconds = CMTimeGetSeconds(materialTime);
+    if (!isfinite(seconds)) seconds = 0;
+    seconds -= (double)delayMs / 1000.0;
+    if (seconds < 0) seconds = 0;
+
+    [_lock lock];
+    const double sr = _sr;
+    [_lock unlock];
+
+    const double startFrame = seconds * sr;
+    const double needFrames = (double)frames * (sr / outRate) + 2.0;
+    if (![self ensureWindowCoversFrame:startFrame frames:needFrames]) return NO;
+
+    const float noiseAmt = OLClamp(noiseAmount, 0, 1) * 0.09f;
+    const double step = sr / outRate;
+
+    [_lock lock];
+    uint32_t seed = _noiseSeed;
+    float lp = _noiseLP;
+
+    for (UInt32 c = 0; c < outCh; c++) {
+        // 非交织：第 c 个声道在第 c 个 buffer；交织：所有声道在 buffer 0
+        UInt32 bufIndex = nonInterleaved ? c : 0;
+        if (bufIndex >= ioData->mNumberBuffers) break;
+        uint8_t *base = (uint8_t *)ioData->mBuffers[bufIndex].mData;
+        if (!base) continue;
+        UInt32 bch = nonInterleaved ? 1 : outCh;
+        UInt32 cap = ioData->mBuffers[bufIndex].mDataByteSize / (bch * bytesPerSample);
+        UInt32 n = MIN(frames, cap);
+
+        for (UInt32 i = 0; i < n; i++) {
+            float v = [self sampleAtFrameLocked:startFrame + i * step channel:c];
+            if (noiseAmt > 0.0f) v += noiseAmt * [self nextNoiseWithSeed:&seed lp:&lp];
+            v = OLClamp(v, -1.0f, 1.0f);
+            size_t offset = nonInterleaved ? ((size_t)i * bytesPerSample)
+                                           : (((size_t)i * outCh + c) * bytesPerSample);
+            if (isFloat) {
+                *(float *)(base + offset) = v;
+            } else {
+                *(int16_t *)(base + offset) = (int16_t)lrintf(v * 32767.0f);
+            }
+        }
+    }
+    _noiseSeed = seed;
+    _noiseLP = lp;
+    [_lock unlock];
+    return YES;
+}
+
 @end
