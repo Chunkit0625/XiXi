@@ -418,7 +418,7 @@ static const double kOLPrefetchSeconds  = 2.0;    // 需求之外的预取余量
     const double outRate = asbd->mSampleRate;
     const UInt32 outCh = asbd->mChannelsPerFrame ? asbd->mChannelsPerFrame : 1;
     const UInt32 bytesPerSample = asbd->mBitsPerChannel / 8;
-    if (outRate <= 0 || bytesPerSample != 2 && bytesPerSample != 4) return NO;
+    if (outRate <= 0 || (bytesPerSample != 2 && bytesPerSample != 4)) return NO;
 
     const BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
     const BOOL nonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
