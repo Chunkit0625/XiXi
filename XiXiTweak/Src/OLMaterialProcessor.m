@@ -478,6 +478,10 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     }
     // 声音替换/音频噪声开关变化时，按需加载或释放整条音轨（省内存）
     [self syncAudioSource];
+    // 「允许外放音频」即时生效：勾选则启动外放，取消则立即停掉并恢复纯数字注入。
+    // 直播未开始或没勾声音替换时，maybeStartSpeakerPlayback 内部会安全跳过。
+    if (st.allowSpeaker && _live) [self maybeStartSpeakerPlayback];
+    else [self stopSpeakerPlayback];
     [[OLPreviewOverlay shared] refresh];
 }
 
@@ -501,10 +505,17 @@ static CIImage *OLCreateDustImage(CGFloat size) {
 
 #pragma mark - 外放模式（素材原声直接放出来，麦克风收进去）
 
-// 开播即放，不做任何"钩子是否生效"的判断；
-// 同时告诉采集桥音频链路走直通，避免双重声音。
+// 外放开关：只有用户显式勾选「允许外放音频」(allowSpeaker=YES) 才会启动扬声器播放。
+// 默认关闭时本方法立即返回，音频走纯数字注入链路（fillSampleBuffer/fillPCMBuffer），
+// 扬声器完全无声。勾选后素材原声从扬声器播出，同时让采集桥音频链路走直通，
+// 避免"外放被麦克风收回"和"数字替换"叠成双重声音。
 - (void)maybeStartSpeakerPlayback {
     OLSettings *st = [OLSettings shared];
+    // 关键：未勾选「允许外放音频」时绝不外放，保持纯数字注入
+    if (!st.allowSpeaker) {
+        [self stopSpeakerPlayback];   // 若之前在放，取消勾选后立即停掉并恢复数字注入
+        return;
+    }
     if (!_live || !st.replaceAudio || !st.audioEnabled) return;
     if (!_url || _streamMode) return;
 

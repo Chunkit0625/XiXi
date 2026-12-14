@@ -657,6 +657,12 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         [OLSettings shared].replaceAudio = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
+    // 允许外放音频：默认关，勾选后素材原声才从扬声器播出（让麦克风收回）。
+    // 不勾时音频走纯数字注入，扬声器完全无声。applySettingsChange 会即时启停外放。
+    [_stack addArrangedSubview:[self switchRow:@"允许外放音频" value:st.allowSpeaker action:^(BOOL on) {
+        [OLSettings shared].allowSpeaker = on;
+        [[OLMaterialProcessor shared] applySettingsChange];
+    }]];
 
     UILabel *rotLabel = [self label:@"旋转" size:14 color:[UIColor whiteColor] weight:UIFontWeightRegular];
     [_stack addArrangedSubview:rotLabel];

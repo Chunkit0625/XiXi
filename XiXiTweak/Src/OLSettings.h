@@ -27,7 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSInteger rotation;      // 0 / 180
 @property (nonatomic, assign) float playbackRate;      // 0.75 / 1.0 / 1.25 / 1.5 / 2.0
 @property (nonatomic, assign) BOOL looping;            // 循环播放
-@property (nonatomic, assign) BOOL replaceAudio;       // 声音替换
+@property (nonatomic, assign) BOOL replaceAudio;       // 声音替换（把素材音轨送进直播）
+@property (nonatomic, assign) BOOL allowSpeaker;       // 允许外放：勾选后素材原声从扬声器播出、麦克风收回；默认关=纯数字注入不外放
 
 // ---- 增强页（默认全关）----
 @property (nonatomic, assign) BOOL randomBlur;         // 随机虚焦

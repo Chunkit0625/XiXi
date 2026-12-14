@@ -33,6 +33,7 @@
         _playbackRate = 1.0f;
         _looping = YES;
         _replaceAudio = NO;
+        _allowSpeaker = NO;   // 默认不外放，音频纯数字注入
         _randomBlur = NO;
         _jitterStrength = 0.25f;
         _lightDrift = NO;
@@ -70,6 +71,7 @@
     OL_LOAD_FLOAT(playbackRate, 1.0f);
     OL_LOAD_BOOL(looping, YES);
     OL_LOAD_BOOL(replaceAudio, NO);
+    OL_LOAD_BOOL(allowSpeaker, NO);
     OL_LOAD_BOOL(randomBlur, NO);
     OL_LOAD_FLOAT(jitterStrength, 0.25f);
     OL_LOAD_BOOL(lightDrift, NO);
@@ -115,6 +117,7 @@
     OL_SAVE_FLOAT(playbackRate);
     OL_SAVE_BOOL(looping);
     OL_SAVE_BOOL(replaceAudio);
+    OL_SAVE_BOOL(allowSpeaker);
     OL_SAVE_BOOL(randomBlur);
     OL_SAVE_FLOAT(jitterStrength);
     OL_SAVE_BOOL(lightDrift);
@@ -143,7 +146,7 @@
     [s appendFormat:@"materialRatio: %.2f\n", self.materialRatio];
     [s appendFormat:@"mirrored: %d  rotation: %ld  rate: %.2f  loop: %d\n",
      self.mirrored, (long)self.rotation, self.playbackRate, self.looping];
-    [s appendFormat:@"coverRealCamera: %d  replaceAudio: %d\n", self.coverRealCamera, self.replaceAudio];
+    [s appendFormat:@"coverRealCamera: %d  replaceAudio: %d  allowSpeaker: %d\n", self.coverRealCamera, self.replaceAudio, self.allowSpeaker];
     [s appendFormat:@"jitter: %.2f  disturbance: %.2f  realism: %d\n",
      self.jitterStrength, self.disturbanceStrength, self.realism];
     [s appendFormat:@"randomBlur: %d  lightDrift: %d  deWeight: %d  frameJitter: %d  lensDust: %d  audioNoise: %d\n",
