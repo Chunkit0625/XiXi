@@ -244,7 +244,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 
     if (_collapsed) {
         _floatingButton.center = CGPointMake(CGRectGetMidX(_card.frame) + width / 2 - 26,
-                                             CGRectGetMinY(_card.frame) + 26);
+                                             CGRectGetMinY(_card.frame) + 104);
     }
 }
 
@@ -299,7 +299,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         self->_floatingButton.hidden = !collapsed;
         if (collapsed) {
             self->_floatingButton.center = CGPointMake(CGRectGetMidX(self->_card.frame) + self->_cardWidth / 2 - 26,
-                                                       CGRectGetMinY(self->_card.frame) + 26);
+                                                       CGRectGetMinY(self->_card.frame) + 104);
         }
     };
     if (animated) {
@@ -320,7 +320,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _floatingButton.hidden = !_collapsed;
     if (_collapsed) {
         _floatingButton.center = CGPointMake(CGRectGetMidX(_card.frame) + _cardWidth / 2 - 26,
-                                             CGRectGetMinY(_card.frame) + 26);
+                                             CGRectGetMinY(_card.frame) + 104);
     }
 }
 
