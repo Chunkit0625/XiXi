@@ -95,7 +95,7 @@
     _disturbanceStrength = (float)OLClamp(_disturbanceStrength, 0.0, 1.0);
     _jitterStrength = (float)OLClamp(_jitterStrength, 0.0, 1.0);
     _audioDelayMs = (NSInteger)OLClamp((CGFloat)_audioDelayMs, 0, 200);
-    _playbackRate = (float)OLClamp(_playbackRate, 0.75, 2.0);
+    _playbackRate = 1.0f;   // 变速功能已移除，固定 1.0（忽略旧存档值）
     if (_rotation != 180) _rotation = 0;
 
     OLSetLogEnabled(_debugLog);
