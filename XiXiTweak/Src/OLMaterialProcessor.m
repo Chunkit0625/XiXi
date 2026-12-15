@@ -429,11 +429,11 @@ static CIImage *OLCreateDustImage(CGFloat size) {
 - (void)play {
     if (!_player) return;
     _playing = YES;
-    float rate = [OLSettings shared].playbackRate;
+    // 播放速度功能已移除，固定 1.0
     if (@available(iOS 10.0, *)) {
-        [_player playImmediatelyAtRate:rate];
+        [_player playImmediatelyAtRate:1.0f];
     } else {
-        _player.rate = rate;
+        _player.rate = 1.0f;
     }
 }
 
@@ -459,12 +459,14 @@ static CIImage *OLCreateDustImage(CGFloat size) {
 }
 
 - (void)applyPlaybackRate:(float)rate {
+    // 变速功能已移除，忽略传入值，始终固定 1.0（保留方法以兼容头文件声明）
+    (void)rate;
     OLSettings *st = [OLSettings shared];
-    st.playbackRate = (float)OLClamp(rate, 0.75, 2.0);
+    st.playbackRate = 1.0f;
     [st persist];
     if (_player && _playing) {
-        if (@available(iOS 10.0, *)) [_player playImmediatelyAtRate:st.playbackRate];
-        else _player.rate = st.playbackRate;
+        if (@available(iOS 10.0, *)) [_player playImmediatelyAtRate:1.0f];
+        else _player.rate = 1.0f;
     }
 }
 
@@ -473,8 +475,9 @@ static CIImage *OLCreateDustImage(CGFloat size) {
     [st persist];
     if (_player) _player.muted = YES;
     if (_player && _playing) {
-        if (@available(iOS 10.0, *)) [_player playImmediatelyAtRate:st.playbackRate];
-        else _player.rate = st.playbackRate;
+        // 播放速度固定 1.0
+        if (@available(iOS 10.0, *)) [_player playImmediatelyAtRate:1.0f];
+        else _player.rate = 1.0f;
     }
     // 声音替换/音频噪声开关变化时，按需加载或释放整条音轨（省内存）
     [self syncAudioSource];
