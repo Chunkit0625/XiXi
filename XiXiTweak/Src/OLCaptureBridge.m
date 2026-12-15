@@ -12,6 +12,7 @@
 
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <stdatomic.h>
 
 // 枚举可能的音频采集类，用来定位 TikTok 直播麦克风走的是哪一路
 static NSString *OLAudioClassCandidates(void) {
@@ -340,7 +341,7 @@ static void OLReplaceImplementation(Class cls, SEL sel, IMP newIMP, IMP *originS
     NSUInteger _tapInstalls;
     NSUInteger _audioSBFrames;
     NSUInteger _audioSBOK;
-    BOOL _audioPassthrough;
+    atomic_bool _audioPassthrough;   // RT 线程无锁读
 }
 @end
 
@@ -400,11 +401,11 @@ static void OLReplaceImplementation(Class cls, SEL sel, IMP newIMP, IMP *originS
 }
 
 - (void)setAudioPassthrough:(BOOL)on {
-    @synchronized (self) { _audioPassthrough = on; }
+    atomic_store(&_audioPassthrough, on);
 }
 
 - (BOOL)audioPassthrough {
-    @synchronized (self) { return _audioPassthrough; }
+    return atomic_load(&_audioPassthrough);
 }
 
 - (NSUInteger)audioReplacementFrames {
