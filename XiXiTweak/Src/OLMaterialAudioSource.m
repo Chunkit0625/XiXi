@@ -39,6 +39,11 @@ static const double kOLBgPrefetchAhead  = 8.0;    // 后台预取：比播放位
     uint32_t _noiseSeed;
     float _noiseLP;
 
+    // 时间平滑：抹平 currentTime 的量化跳格，消除取样点不连续导致的咔哒
+    double _smoothSeconds;
+    BOOL _smoothValid;
+    BOOL _smoothPaused;
+
     // 后台预取：把解码从出声线程挪走，消除爆音。仅用 NSLock + 普通串行队列，
     // 不引入 __thread / os_unfair_lock / 双缓冲等挑环境的写法。
     dispatch_queue_t _prefetchQueue;
@@ -47,6 +52,7 @@ static const double kOLBgPrefetchAhead  = 8.0;    // 后台预取：比播放位
 }
 - (void)startPrefetch;
 - (void)prefetchLoop:(unsigned)gen;
+- (double)smoothMaterialSeconds:(double)raw paused:(BOOL)paused;
 @end
 
 @implementation OLMaterialAudioSource
@@ -68,8 +74,39 @@ static const double kOLBgPrefetchAhead  = 8.0;    // 后台预取：比播放位
         _prefetchQueue = dispatch_queue_create("ol.audio.prefetch", DISPATCH_QUEUE_SERIAL);
         atomic_init(&_prefetchGen, 0);
         _prefetchRunning = NO;
+        _smoothValid = NO;
+        _smoothPaused = YES;
     }
     return self;
+}
+
+// 时间平滑：currentTime 是跳格更新（约 30ms 一跳），直接拿来取样会让相邻帧
+// 取样位置忽停忽跳 → 咔哒。这里用单调推进的平滑值：
+//  - 播放推进：平滑值朝 raw 缓慢跟进（alpha），把"跳格"摊成斜坡；
+//  - 若 raw 倒退或大幅跳变（换素材/循环）：立即重置，避免长时间错位；
+//  - paused（未开播）：重置平滑，下次开播从当前位置重新开始。
+// 多次调用只是重复收敛，不会累加跑偏（幂等），故多条链路共用也安全。
+- (double)smoothMaterialSeconds:(double)raw paused:(BOOL)paused {
+    [_lock lock];
+    double out;
+    if (paused || !isfinite(raw)) {
+        _smoothValid = NO;
+        out = isfinite(raw) ? raw : 0.0;
+    } else if (!_smoothValid || raw < _smoothSeconds - 0.25 || raw > _smoothSeconds + 0.5) {
+        // 首次 / 明显倒退 / 向前跳变太大：重置到 raw
+        _smoothSeconds = raw;
+        _smoothValid = YES;
+        out = raw;
+    } else {
+        // 单调平滑跟进：只前进、每帧只追一小步，抹平跳格
+        const double alpha = 0.35;
+        _smoothSeconds += (raw - _smoothSeconds) * alpha;
+        if (_smoothSeconds > raw) _smoothSeconds = raw;   // 不超前于真实时间
+        out = _smoothSeconds;
+    }
+    _smoothPaused = paused;
+    [_lock unlock];
+    return out;
 }
 
 - (BOOL)isReady {
@@ -327,6 +364,8 @@ static const double kOLBgPrefetchAhead  = 8.0;    // 后台预取：比播放位
 
     double seconds = CMTimeGetSeconds(materialTime);
     if (!isfinite(seconds)) seconds = 0;
+    BOOL paused = ![[OLMaterialProcessor shared] isLive];
+    seconds = [self smoothMaterialSeconds:seconds paused:paused];
     seconds -= (double)delayMs / 1000.0;
     if (seconds < 0) seconds = 0;
 
@@ -397,6 +436,8 @@ static const double kOLBgPrefetchAhead  = 8.0;    // 后台预取：比播放位
 
     double seconds = CMTimeGetSeconds(materialTime);
     if (!isfinite(seconds)) seconds = 0;
+    BOOL paused = ![[OLMaterialProcessor shared] isLive];
+    seconds = [self smoothMaterialSeconds:seconds paused:paused];
     seconds -= (double)delayMs / 1000.0;
     if (seconds < 0) seconds = 0;
 
@@ -498,6 +539,8 @@ static const double kOLBgPrefetchAhead  = 8.0;    // 后台预取：比播放位
 
     double seconds = CMTimeGetSeconds(materialTime);
     if (!isfinite(seconds)) seconds = 0;
+    BOOL paused = ![[OLMaterialProcessor shared] isLive];
+    seconds = [self smoothMaterialSeconds:seconds paused:paused];
     seconds -= (double)delayMs / 1000.0;
     if (seconds < 0) seconds = 0;
 
