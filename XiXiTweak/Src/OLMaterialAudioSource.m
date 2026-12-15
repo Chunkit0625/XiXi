@@ -2,20 +2,24 @@
 //  OLMaterialAudioSource.m
 //  xixi
 //
-//  后台流式预解码音频源（RT-safe，支持任意时长且音画同步）：
-//    - 后台串行队列按「素材当前时间 currentTime」顺序解码，只保留当前位置
-//      前后约 10 秒的滑动窗口，内存恒定，不 OOM，也不限制素材时长。
-//    - 音频取样位置 = currentTime - delay，严格跟随视频 → 任意时长音画同步。
-//    - 发布用双不可变快照 + 原子切换：RT 线程（AudioUnitRender / tap /
-//      AVCapture 音频回调）只持有快照强引用做只读采样，零解码、零分配、
-//      零系统调用，彻底消除 RT 线程超时导致的爆音/咔哒。
-//    三条注入链路共用同一份快照，对外接口不变。
+//  Dayu 式音频源：后台提前解码 + RT 线程只读快照（RT-safe）
+//
+//  - 后台串行队列按「素材当前时间 currentTime」顺序解码，只保留当前位置
+//    前后约 10 秒的滑动窗口，内存恒定，不 OOM，也不限制素材时长。
+//  - 取样位置 = currentTime - delay，严格跟随视频 → 任意时长音画同步。
+//  - 发布用双不可变快照 + 原子索引切换：音频回调（AudioUnitRender / tap /
+//    AVCapture）只取现成快照做只读采样，零解码、零分配 → 消除爆音。
+//
+//  稳定性说明（相对上一版）：
+//  - 不使用 __thread 线程私有变量：注入型 dylib 的 TLS 段在部分加载方式下
+//    未初始化，音频回调首次访问会直接闪退。噪声改为无状态确定性函数。
+//  - 不使用 os_unfair_lock：换回 NSLock（已验证可正常加载），且只在快照
+//    切换的几条指令期间持有，不包围解码。
 //
 
 #import "OLMaterialAudioSource.h"
 #import "OLMaterialProcessor.h"
 #import "OLCommon.h"
-#import <os/lock.h>
 #import <stdatomic.h>
 #import <math.h>
 
@@ -49,19 +53,20 @@ static inline float OLSampleAtFrame(const OLPcmData *pcm, double absFrame, UInt3
     return a + (b - a) * frac;
 }
 
-// 低通白噪声：纯 C，状态由线程局部持有，彻底无锁
-static inline float OLNextNoise(uint32_t *seed, float *lp) {
-    *seed = (*seed * 1664525u) + 1013904223u;
-    const float white = ((float)((*seed >> 9) & 0x7FFFFF) / 4194304.0f) - 1.0f;
-    *lp = (*lp * 0.88f) + (white * 0.12f);
-    return *lp;
+// 无状态伪随机（基于绝对帧号 hash），相邻帧做平均近似低通。
+// 彻底无可变状态、无锁、无 TLS，RT 线程安全；噪声默认关闭，收益无关紧要。
+static inline float OLNoiseAtFrame(double absFrame) {
+    uint64_t x = (uint64_t)(int64_t)absFrame;
+    x ^= x >> 12; x *= 0x9E3779B97F4A7C15ULL; x ^= x >> 25;
+    float w0 = ((float)((x >> 9) & 0x7FFFFF) / 4194304.0f) - 1.0f;
+    uint64_t y = (uint64_t)(int64_t)(absFrame - 1.0);
+    y ^= y >> 12; y *= 0x9E3779B97F4A7C15ULL; y ^= y >> 25;
+    float w1 = ((float)((y >> 9) & 0x7FFFFF) / 4194304.0f) - 1.0f;
+    return (w0 + w1) * 0.5f;
 }
 
-static __thread uint32_t tNoiseSeed = 0x9E3779B9u;
-static __thread float    tNoiseLP   = 0.0f;
-
 @interface OLMaterialAudioSource () {
-    os_unfair_lock _lock;       // 只保护快照槽位切换；持有时间仅几条指令
+    NSLock *_lock;              // 只保护快照槽位切换；持有时间仅几条指令
     NSData *_slots[2];          // 两个不可变 PCM 快照，双缓冲
     double _slotStart[2];
     double _slotSr[2];
@@ -88,7 +93,7 @@ static __thread float    tNoiseLP   = 0.0f;
 
 - (instancetype)init {
     if ((self = [super init])) {
-        _lock = OS_UNFAIR_LOCK_INIT;
+        _lock = [NSLock new];
         atomic_init(&_active, 0);
         atomic_init(&_prepared, false);
         atomic_init(&_generation, 0);
@@ -102,20 +107,20 @@ static __thread float    tNoiseLP   = 0.0f;
 - (BOOL)isReady { return atomic_load(&_prepared); }
 
 - (double)sourceSampleRate {
-    os_unfair_lock_lock(&_lock); double v = _slotSr[atomic_load(&_active)]; os_unfair_lock_unlock(&_lock);
+    [_lock lock]; double v = _slotSr[atomic_load(&_active)]; [_lock unlock];
     return (v > 0) ? v : _sr;
 }
 - (NSUInteger)sourceFrameCount {
-    os_unfair_lock_lock(&_lock);
+    [_lock lock];
     int idx = atomic_load(&_active);
     NSData *d = _slots[idx];
     UInt32 ch = _slotCh[idx];
     NSUInteger v = (d && ch) ? (NSUInteger)(d.length / (sizeof(float) * ch)) : 0;
-    os_unfair_lock_unlock(&_lock);
+    [_lock unlock];
     return v;
 }
 - (NSUInteger)sourceChannels {
-    os_unfair_lock_lock(&_lock); UInt32 v = _slotCh[atomic_load(&_active)]; os_unfair_lock_unlock(&_lock);
+    [_lock lock]; UInt32 v = _slotCh[atomic_load(&_active)]; [_lock unlock];
     return (v > 0) ? (NSUInteger)v : (NSUInteger)_ch;
 }
 
@@ -123,7 +128,7 @@ static __thread float    tNoiseLP   = 0.0f;
 // 保证整个采样期间 bytes 有效（后台替换槽位也不会释放它）。
 - (NSData *)snapshotData:(OLPcmData *)out {
     if (!out) return nil;
-    os_unfair_lock_lock(&_lock);
+    [_lock lock];
     int idx = atomic_load(&_active);
     NSData *d = _slots[idx];                 // strong，ARC retain
     if (d && d.length >= sizeof(float) * 4 && _slotCh[idx] > 0) {
@@ -139,18 +144,18 @@ static __thread float    tNoiseLP   = 0.0f;
         out->sr = 0;
         out->startFrame = 0;
     }
-    os_unfair_lock_unlock(&_lock);
+    [_lock unlock];
     return (out->frames > 1) ? d : nil;
 }
 
 - (void)reset {
     atomic_fetch_add(&_generation, 1);
-    os_unfair_lock_lock(&_lock);
+    [_lock lock];
     _slots[0] = nil;
     _slots[1] = nil;
     atomic_store(&_active, 0);
     atomic_store(&_prepared, false);
-    os_unfair_lock_unlock(&_lock);
+    [_lock unlock];
 }
 
 - (void)loadURL:(NSURL *)url {
@@ -226,7 +231,7 @@ static __thread float    tNoiseLP   = 0.0f;
 }
 
 - (void)publishBuild:(NSData *)build start:(double)start sr:(double)sr ch:(UInt32)ch {
-    os_unfair_lock_lock(&_lock);
+    [_lock lock];
     int next = atomic_load(&_active) ^ 1;
     _slots[next] = build;            // 不可变快照，ARC 持有
     _slotStart[next] = start;
@@ -234,7 +239,7 @@ static __thread float    tNoiseLP   = 0.0f;
     _slotCh[next] = ch;
     atomic_store(&_active, next);
     atomic_store(&_prepared, true);
-    os_unfair_lock_unlock(&_lock);
+    [_lock unlock];
 }
 
 - (void)streamLoop:(NSURL *)url generation:(unsigned)gen ch:(UInt32)ch sr:(double)sr {
@@ -246,74 +251,75 @@ static __thread float    tNoiseLP   = 0.0f;
     BOOL published = NO;
 
     while (atomic_load(&_generation) == gen) {
-        // 素材当前时间（非 RT 线程，读 AVPlayer 安全）
-        double mat = CMTimeGetSeconds([[OLMaterialProcessor shared] currentTime]);
-        if (!isfinite(mat) || mat < 0) mat = 0;
+        @autoreleasepool {
+            // 素材当前时间（非 RT 线程，读 AVPlayer 安全）
+            double mat = CMTimeGetSeconds([[OLMaterialProcessor shared] currentTime]);
+            if (!isfinite(mat) || mat < 0) mat = 0;
 
-        double needStart = (mat - kOLPrerollSeconds) * sr;
-        if (needStart < 0) needStart = 0;
-        double needEnd = (mat + kOLLookaheadSeconds) * sr;
+            double needStart = (mat - kOLPrerollSeconds) * sr;
+            if (needStart < 0) needStart = 0;
+            double needEnd = (mat + kOLLookaheadSeconds) * sr;
 
-        // 是否需要重建 reader（首次 / 往回跳 / 循环 / 跳太远）
-        BOOL needReset = (reader == nil) ||
-                         (needStart < buildStart + 0.2 * sr) ||
-                         (needStart > buildEnd + 1.0 * sr);
-        if (needReset) {
-            AVAssetReader *nr = nil; AVAssetReaderTrackOutput *no = nil;
-            if (![self openReaderAtFrame:needStart / sr url:url sr:sr ch:ch reader:&nr output:&no]) {
-                if (reader) { [reader cancelReading]; reader = nil; out = nil; }
-                usleep(100000);
-                continue;
+            // 是否需要重建 reader（首次 / 往回跳 / 循环 / 跳太远）
+            BOOL needReset = (reader == nil) ||
+                             (needStart < buildStart + 0.2 * sr) ||
+                             (needStart > buildEnd + 1.0 * sr);
+            if (needReset) {
+                AVAssetReader *nr = nil; AVAssetReaderTrackOutput *no = nil;
+                if (![self openReaderAtFrame:needStart / sr url:url sr:sr ch:ch reader:&nr output:&no]) {
+                    if (reader) { [reader cancelReading]; reader = nil; out = nil; }
+                    usleep(100000);
+                    continue;
+                }
+                if (reader) [reader cancelReading];
+                reader = nr;
+                out = no;
+                buildStart = needStart;
+                buildEnd = needStart;
+                [build setLength:0];
+                published = NO;
             }
-            if (reader) [reader cancelReading];
-            reader = nr;
-            out = no;
-            buildStart = needStart;
-            buildEnd = needStart;
-            [build setLength:0];
-            published = NO;
-        }
 
-        // 顺序解码到 needEnd + batch
-        double target = needEnd + kOLDecodeBatchSeconds * sr;
-        BOOL appended = NO;
-        while (buildEnd < target) {
-            CMSampleBufferRef sb = [out copyNextSampleBuffer];
-            if (!sb) break;
-            CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sb);
-            if (block) {
-                size_t len = CMBlockBufferGetDataLength(block);
-                len -= len % (sizeof(float) * ch);
-                if (len > 0) {
-                    const size_t oldLen = build.length;
-                    [build increaseLengthBy:len];
-                    CMBlockBufferCopyDataBytes(block, 0, len, (uint8_t *)[build mutableBytes] + oldLen);
-                    buildEnd += len / (sizeof(float) * ch);
-                    appended = YES;
+            // 顺序解码到 needEnd + batch
+            double target = needEnd + kOLDecodeBatchSeconds * sr;
+            BOOL appended = NO;
+            while (buildEnd < target) {
+                CMSampleBufferRef sb = [out copyNextSampleBuffer];
+                if (!sb) break;
+                CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sb);
+                if (block) {
+                    size_t len = CMBlockBufferGetDataLength(block);
+                    len -= len % (sizeof(float) * ch);
+                    if (len > 0) {
+                        const size_t oldLen = build.length;
+                        [build increaseLengthBy:len];
+                        CMBlockBufferCopyDataBytes(block, 0, len, (uint8_t *)[build mutableBytes] + oldLen);
+                        buildEnd += len / (sizeof(float) * ch);
+                        appended = YES;
+                    }
+                }
+                CFRelease(sb);
+            }
+
+            // 滑动：丢弃已经过去的帧，保持窗口恒定
+            double drop = needStart - buildStart;
+            if (drop > 0.5 * sr) {
+                NSUInteger dropFrames = (NSUInteger)drop;
+                NSUInteger dropBytes = dropFrames * ch * (NSUInteger)sizeof(float);
+                if (dropBytes < build.length) {
+                    [build replaceBytesInRange:NSMakeRange(0, dropBytes) withBytes:NULL length:0];
+                    buildStart += dropFrames;
                 }
             }
-            CFRelease(sb);
-        }
 
-        // 滑动：丢弃已经过去的帧，保持窗口恒定
-        double drop = needStart - buildStart;
-        if (drop > 0.5 * sr) {
-            NSUInteger dropFrames = (NSUInteger)drop;
-            NSUInteger dropBytes = dropFrames * ch * (NSUInteger)sizeof(float);
-            if (dropBytes < build.length) {
-                [build replaceBytesInRange:NSMakeRange(0, dropBytes) withBytes:NULL length:0];
-                buildStart += dropFrames;
+            if (build.length >= sizeof(float) * 4 && (appended || !published)) {
+                NSData *snap = [build copy];   // 不可变
+                if (snap) {
+                    [self publishBuild:snap start:buildStart sr:sr ch:ch];
+                    published = YES;
+                }
             }
         }
-
-        if (build.length >= sizeof(float) * 4 && (appended || !published)) {
-            NSData *snap = [build copy];   // 不可变
-            if (snap) {
-                [self publishBuild:snap start:buildStart sr:sr ch:ch];
-                published = YES;
-            }
-        }
-
         usleep(50000);   // 50ms tick
     }
 
@@ -345,30 +351,28 @@ static __thread float    tNoiseLP   = 0.0f;
     const double step = pcm.sr / outRate;
     const BOOL isFloat = (buffer.format.commonFormat == AVAudioPCMFormatFloat32);
     const float noiseAmt = OLClamp(noiseAmount, 0, 1) * 0.09f;
-    uint32_t seed = tNoiseSeed;
-    float lp = tNoiseLP;
 
     for (UInt32 c = 0; c < outCh; c++) {
         if (isFloat) {
             float *dst = buffer.floatChannelData ? buffer.floatChannelData[c] : NULL;
             if (!dst) continue;
             for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
-                float v = OLSampleAtFrame(&pcm, startFrame + i * step, c);
-                if (noiseAmt > 0.0f) v += noiseAmt * OLNextNoise(&seed, &lp);
+                double af = startFrame + i * step;
+                float v = OLSampleAtFrame(&pcm, af, c);
+                if (noiseAmt > 0.0f) v += noiseAmt * OLNoiseAtFrame(af);
                 dst[i] = OLClamp(v, -1.0f, 1.0f);
             }
         } else if (buffer.int16ChannelData) {
             int16_t *dst = buffer.int16ChannelData[c];
             if (!dst) continue;
             for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
-                float v = OLSampleAtFrame(&pcm, startFrame + i * step, c);
-                if (noiseAmt > 0.0f) v += noiseAmt * OLNextNoise(&seed, &lp);
+                double af = startFrame + i * step;
+                float v = OLSampleAtFrame(&pcm, af, c);
+                if (noiseAmt > 0.0f) v += noiseAmt * OLNoiseAtFrame(af);
                 dst[i] = (int16_t)lrintf(OLClamp(v, -1.0f, 1.0f) * 32767.0f);
             }
         }
     }
-    tNoiseSeed = seed;
-    tNoiseLP = lp;
     (void)keep;   // 持有到函数结束，保证 samples 指针有效
     return YES;
 }
@@ -415,14 +419,13 @@ static __thread float    tNoiseLP   = 0.0f;
     if (!dst) return NO;
 
     const float noiseAmt = OLClamp(noiseAmount, 0, 1) * 0.09f;
-    uint32_t seed = tNoiseSeed;
-    float lp = tNoiseLP;
 
     for (UInt32 c = 0; c < outCh; c++) {
         uint8_t *base = nonInterleaved ? (dst + (size_t)c * frameBytes) : dst;
         for (CMItemCount i = 0; i < frames; i++) {
-            float v = OLSampleAtFrame(&pcm, startFrame + i * step, c);
-            if (noiseAmt > 0.0f) v += noiseAmt * OLNextNoise(&seed, &lp);
+            double af = startFrame + i * step;
+            float v = OLSampleAtFrame(&pcm, af, c);
+            if (noiseAmt > 0.0f) v += noiseAmt * OLNoiseAtFrame(af);
             v = OLClamp(v, -1.0f, 1.0f);
             const size_t offset = nonInterleaved ? ((size_t)i * bytesPerSample)
                                                  : (((size_t)i * outCh + c) * bytesPerSample);
@@ -433,8 +436,6 @@ static __thread float    tNoiseLP   = 0.0f;
             }
         }
     }
-    tNoiseSeed = seed;
-    tNoiseLP = lp;
     (void)keep;
 
     CMBlockBufferRef block = NULL;
@@ -502,8 +503,6 @@ static __thread float    tNoiseLP   = 0.0f;
     const double startFrame = seconds * pcm.sr;
     const double step = pcm.sr / outRate;
     const float noiseAmt = OLClamp(noiseAmount, 0, 1) * 0.09f;
-    uint32_t seed = tNoiseSeed;
-    float lp = tNoiseLP;
 
     for (UInt32 c = 0; c < outCh; c++) {
         UInt32 bufIndex = nonInterleaved ? c : 0;
@@ -515,8 +514,9 @@ static __thread float    tNoiseLP   = 0.0f;
         UInt32 n = MIN(frames, cap);
 
         for (UInt32 i = 0; i < n; i++) {
-            float v = OLSampleAtFrame(&pcm, startFrame + i * step, c);
-            if (noiseAmt > 0.0f) v += noiseAmt * OLNextNoise(&seed, &lp);
+            double af = startFrame + i * step;
+            float v = OLSampleAtFrame(&pcm, af, c);
+            if (noiseAmt > 0.0f) v += noiseAmt * OLNoiseAtFrame(af);
             v = OLClamp(v, -1.0f, 1.0f);
             size_t offset = nonInterleaved ? ((size_t)i * bytesPerSample)
                                            : (((size_t)i * outCh + c) * bytesPerSample);
@@ -527,8 +527,6 @@ static __thread float    tNoiseLP   = 0.0f;
             }
         }
     }
-    tNoiseSeed = seed;
-    tNoiseLP = lp;
     (void)keep;
     return YES;
 }
