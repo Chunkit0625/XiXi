@@ -46,7 +46,6 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 
     UISegmentedControl *_tabControl;
     UISegmentedControl *_rotationControl;
-    UISegmentedControl *_speedControl;
 
     UIScrollView *_scroll;
     UIStackView *_stack;
@@ -346,7 +345,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _capDiagLabel = nil;
     _videoNameLabel = nil; _videoMetaLabel = nil; _thumbView = nil;
     _liveButton = nil; _playButton = nil; _statusLabel = nil; _infoLabel = nil;
-    _rotationControl = nil; _speedControl = nil; _footerLabel = nil;
+    _rotationControl = nil; _footerLabel = nil;
 
     _stack = [[UIStackView alloc] initWithFrame:CGRectZero];
     _stack.axis = UILayoutConstraintAxisVertical;
@@ -674,21 +673,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     }];
     [_stack addArrangedSubview:_rotationControl];
 
-    UILabel *speedLabel = [self label:@"播放速度" size:14 color:[UIColor whiteColor] weight:UIFontWeightRegular];
-    [_stack addArrangedSubview:speedLabel];
-
-    NSArray<NSNumber *> *speeds = @[@0.75, @1.0, @1.25, @1.5, @2.0];
-    NSInteger selected = 1;
-    for (NSInteger i = 0; i < speeds.count; i++) {
-        if (fabs(speeds[i].floatValue - st.playbackRate) < 0.01) { selected = i; break; }
-    }
-    _speedControl = [self segmentedWithItems:@[@"0.75", @"1.0", @"1.25", @"1.5", @"2.0"]
-                                    selected:selected
-                                      action:^(NSInteger index) {
-        [[OLMaterialProcessor shared] applyPlaybackRate:speeds[index].floatValue];
-        [self refreshDynamic];
-    }];
-    [_stack addArrangedSubview:_speedControl];
+    // 播放速度选择已移除，素材固定按 1.0 播放
 
     [self loadThumbnail];
 }
