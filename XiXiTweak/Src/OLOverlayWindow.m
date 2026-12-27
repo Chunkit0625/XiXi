@@ -9,7 +9,9 @@
 
 @implementation OLOverlayWindow
 
-- (BOOL)_canBecomeKeyWindow { return NO; }
+// 平时不抢宿主输入焦点；面板内 UITextField 编辑时临时允许成为 key window，
+// 否则键盘无法弹出（手写/粘贴地址失效）。
+- (BOOL)_canBecomeKeyWindow { return self.allowKeyWindow; }
 - (BOOL)canBecomeFirstResponder { return NO; }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -26,6 +28,8 @@
     OLPanelViewController *_panelVC;
     OLOverlayWindow *_window;
     BOOL _observing;
+    BOOL _keyboardActive;
+    UIWindow *_savedKeyWindow;
 }
 @end
 
@@ -77,15 +81,39 @@
 }
 
 - (void)handleKeyWindowChange:(NSNotification *)note {
-    if (!_window || note.object == _window) return;
+    if (!_window || note.object == _window || _keyboardActive) return;
     [self raise];
+}
+
+- (void)setKeyboardInputActive:(BOOL)active {
+    if (!_window) return;
+    if (active) {
+        if (_keyboardActive) return;
+        _keyboardActive = YES;
+        _savedKeyWindow = [UIApplication sharedApplication].keyWindow;
+        _window.allowKeyWindow = YES;
+        // 输入期间临时降层，确保系统键盘在面板之上，不会被面板挡住
+        _window.windowLevel = UIWindowLevelStatusBar + 100;
+        [_window makeKeyWindow];
+    } else {
+        if (!_keyboardActive) return;
+        _keyboardActive = NO;
+        _window.allowKeyWindow = NO;
+        if (_savedKeyWindow && _savedKeyWindow != _window) {
+            [_savedKeyWindow makeKeyWindow];
+        }
+        _savedKeyWindow = nil;
+        [self raise];
+    }
 }
 
 - (void)raise {
     if (!_window) return;
-    // 用层级抖一下强制重排到最前，避免 makeKeyAndVisible 抢走输入焦点
-    _window.windowLevel = UIWindowLevelAlert + 99;
-    _window.windowLevel = UIWindowLevelAlert + 100;
+    // 输入期间维持低层级，避免把键盘盖住；平时用层级抖一下强制重排到最前，
+    // 避免 makeKeyAndVisible 抢走输入焦点
+    CGFloat base = _keyboardActive ? (UIWindowLevelStatusBar + 100) : (UIWindowLevelAlert + 100);
+    _window.windowLevel = base - 1;
+    _window.windowLevel = base;
 }
 
 - (void)togglePanel {

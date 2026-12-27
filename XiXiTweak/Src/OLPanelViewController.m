@@ -4,8 +4,8 @@
 //
 //  四页签悬浮控制面板（UIKit 重写原 SwiftUI 版 OwnLiveControlPanel）：
 //    直播页：开始/结束直播、画面/音频/真实感、素材占比、音画延迟显示、结束确认
-//    素材页：相册+文件选择、缩略图、播放/暂停+实时进度、循环/镜像/覆盖真机/声音替换、
-//            旋转 0/180、速度 0.75~2.0
+//    素材页：相册+文件选择、取消素材、缩略图、播放/暂停+实时进度、面板内流地址输入、
+//            循环/镜像/覆盖真机/声音替换/允许外放音频、旋转 0/180
 //    增强页：随机虚焦、轻微抖动、光线漂移、去重扰动、帧抖动、镜头脏点、音频噪声
 //    高级页：扰动强度、抖动/去重/光照扰动、音画延迟目标 0~200ms、复制诊断
 //
@@ -29,14 +29,17 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 
 @interface OLPanelViewController () <PHPickerViewControllerDelegate,
                                      UIDocumentPickerDelegate,
+                                     UITextFieldDelegate,
                                      UIGestureRecognizerDelegate> {
     UIView *_card;
     UIView *_header;
     UIButton *_floatingButton;
 
     UILabel *_titleLabel;
+    UILabel *_headerStatusLabel;      // 顶栏常驻直播状态（所有页签可见）
     UILabel *_statusLabel;
     UILabel *_infoLabel;
+    UILabel *_liveSourceLabel;
     UILabel *_footerLabel;
     UILabel *_capDiagLabel;
 
@@ -61,12 +64,19 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     UILabel *_delayValueLabel;
     UILabel *_videoNameLabel;
     UILabel *_videoMetaLabel;
+    UILabel *_thumbEmptyLabel;
     UIImageView *_thumbView;
+    UITextField *_streamField;
+    UIButton *_streamToggleBtn;
+    UIView *_streamExpandView;
 
     NSTimer *_timer;
     NSInteger _tab;
     BOOL _collapsed;
     BOOL _draggingProgress;
+    BOOL _streamExpanded;
+    BOOL _vcKeyboardActive;
+    CGFloat _keyboardTop;
     CGPoint _cardOrigin;
     CGFloat _cardWidth;
     CGFloat _cardHeight;
@@ -100,6 +110,10 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
                                              selector:@selector(onAssetLoaded:)
                                                  name:@"OLMaterialDidLoadNotification"
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onKeyboardChange:)
+                                                 name:UIKeyboardWillChangeFrameNotification
+                                               object:nil];
 }
 
 - (void)dealloc {
@@ -110,6 +124,17 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 - (void)onAssetLoaded:(NSNotification *)note {
     [self loadThumbnail];
     [self refreshDynamic];
+}
+
+- (void)onKeyboardChange:(NSNotification *)note {
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
+    _keyboardTop = (endFrame.origin.y < screenH - 10.0) ? CGRectGetMinY(endFrame) : 0;
+    [self layoutCard];
+    if (_keyboardTop > 0 && _streamField.isEditing && _scroll) {
+        CGRect r = [_streamField convertRect:_streamField.bounds toView:_scroll];
+        [_scroll scrollRectToVisible:CGRectInset(r, 0, -24) animated:YES];
+    }
 }
 
 - (void)viewDidLayoutSubviews {
@@ -145,6 +170,17 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     _titleLabel.tag = 1002;
     [_header addSubview:_titleLabel];
+
+    // 顶栏常驻状态胶囊：切到任何页签都能看到是否在播
+    _headerStatusLabel = [UILabel new];
+    _headerStatusLabel.text = @"待机";
+    _headerStatusLabel.textColor = [UIColor whiteColor];
+    _headerStatusLabel.backgroundColor = [UIColor colorWithRed:0.20 green:0.80 blue:0.42 alpha:0.22];
+    _headerStatusLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    _headerStatusLabel.textAlignment = NSTextAlignmentCenter;
+    _headerStatusLabel.layer.cornerRadius = 10;
+    _headerStatusLabel.clipsToBounds = YES;
+    [_header addSubview:_headerStatusLabel];
 
     _collapseButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [_collapseButton setTitle:@"—" forState:UIControlStateNormal];
@@ -230,21 +266,28 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _cardOrigin.x = MAX(6.0, MIN(_cardOrigin.x, bounds.size.width - width - 6.0));
     _cardOrigin.y = MAX(28.0, MIN(_cardOrigin.y, bounds.size.height - height - 12.0));
 
-    _card.frame = CGRectMake(_cardOrigin.x, _cardOrigin.y, width, height);
+    // 输入流地址时若被键盘遮挡，临时压低面板高度，让输入框始终可见
+    CGFloat visibleHeight = height;
+    if (_vcKeyboardActive && _keyboardTop > 0) {
+        visibleHeight = MIN(height, MAX(280.0, _keyboardTop - _cardOrigin.y - 16.0));
+    }
+
+    _card.frame = CGRectMake(_cardOrigin.x, _cardOrigin.y, width, visibleHeight);
     _header.frame = CGRectMake(0, 0, width, 46);
 
     UIView *dot = [_header viewWithTag:1001];
     dot.frame = CGRectMake(16, 19, 9, 9);
-    _titleLabel.frame = CGRectMake(31, 12, width - 100, 22);
+    _titleLabel.frame = CGRectMake(31, 12, width - 180, 22);
+    _headerStatusLabel.frame = CGRectMake(width - 152, 13, 96, 20);
     _collapseButton.frame = CGRectMake(width - 50, 8, 42, 30);
 
     _tabControl.frame = CGRectMake(12, 48, width - 24, 34);
     CGFloat scrollTop = 90;
-    _scroll.frame = CGRectMake(0, scrollTop, width, height - scrollTop);
+    _scroll.frame = CGRectMake(0, scrollTop, width, visibleHeight - scrollTop);
 
     if (_collapsed) {
         _floatingButton.center = CGPointMake(CGRectGetMidX(_card.frame) + width / 2 - 26,
-                                             CGRectGetMinY(_card.frame) + 104);
+                                             CGRectGetMinY(_card.frame) + 26);
     }
 }
 
@@ -299,7 +342,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         self->_floatingButton.hidden = !collapsed;
         if (collapsed) {
             self->_floatingButton.center = CGPointMake(CGRectGetMidX(self->_card.frame) + self->_cardWidth / 2 - 26,
-                                                       CGRectGetMinY(self->_card.frame) + 104);
+                                                       CGRectGetMinY(self->_card.frame) + 26);
         }
     };
     if (animated) {
@@ -320,7 +363,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _floatingButton.hidden = !_collapsed;
     if (_collapsed) {
         _floatingButton.center = CGPointMake(CGRectGetMidX(_card.frame) + _cardWidth / 2 - 26,
-                                             CGRectGetMinY(_card.frame) + 104);
+                                             CGRectGetMinY(_card.frame) + 26);
     }
 }
 
@@ -343,8 +386,10 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _ratioSlider = nil; _progressSlider = nil; _disturbanceSlider = nil; _delaySlider = nil;
     _ratioValueLabel = nil; _progressValueLabel = nil; _disturbanceValueLabel = nil; _delayValueLabel = nil;
     _capDiagLabel = nil;
-    _videoNameLabel = nil; _videoMetaLabel = nil; _thumbView = nil;
+    _videoNameLabel = nil; _videoMetaLabel = nil; _thumbView = nil; _thumbEmptyLabel = nil;
+    _streamField = nil; _streamToggleBtn = nil; _streamExpandView = nil; _streamExpanded = NO;
     _liveButton = nil; _playButton = nil; _statusLabel = nil; _infoLabel = nil;
+    _liveSourceLabel = nil;
     _rotationControl = nil; _footerLabel = nil;
 
     _stack = [[UIStackView alloc] initWithFrame:CGRectZero];
@@ -379,6 +424,59 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     l.textColor = color;
     l.numberOfLines = 0;
     return l;
+}
+
+- (UILabel *)sectionTitle:(NSString *)text {
+    return [self label:text size:13 color:[UIColor colorWithWhite:0.86 alpha:1.0] weight:UIFontWeightSemibold];
+}
+
+- (UILabel *)sectionNote:(NSString *)text {
+    return [self label:text size:11 color:[UIColor colorWithWhite:0.55 alpha:1.0] weight:UIFontWeightRegular];
+}
+
+- (UIView *)cardWithViews:(NSArray<UIView *> *)views spacing:(CGFloat)spacing padding:(CGFloat)pad {
+    UIStackView *inner = [[UIStackView alloc] initWithArrangedSubviews:views];
+    inner.axis = UILayoutConstraintAxisVertical;
+    inner.spacing = spacing;
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *card = [UIView new];
+    card.backgroundColor = OLRowBG();
+    card.layer.cornerRadius = 14;
+    [card addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:pad],
+        [inner.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-pad],
+        [inner.topAnchor constraintEqualToAnchor:card.topAnchor constant:pad],
+        [inner.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-pad],
+    ]];
+    return card;
+}
+
+- (UIView *)switchRow:(NSString *)title note:(NSString *)note value:(BOOL)on action:(void (^)(BOOL on))action {
+    UISwitch *sw = [UISwitch new];
+    sw.on = on;
+    sw.onTintColor = OLGreen();
+    __block void (^handler)(BOOL) = [action copy];
+    [sw addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull act) {
+        UISwitch *sender = (UISwitch *)act.sender;
+        if (handler) handler(sender.isOn);
+    }] forControlEvents:UIControlEventValueChanged];
+    [sw setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [sw setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *left = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self label:title size:14 color:[UIColor whiteColor] weight:UIFontWeightRegular],
+        [self sectionNote:note]
+    ]];
+    left.axis = UILayoutConstraintAxisVertical;
+    left.spacing = 2.0;
+    [left setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[left, sw]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 10.0;
+    return row;
 }
 
 - (UIView *)switchRow:(NSString *)title value:(BOOL)on action:(void (^)(BOOL on))action {
@@ -490,37 +588,37 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 #pragma mark - 直播页
 
 - (void)buildLiveTab {
+    // 主操作卡：状态 + 当前素材 + 开播按钮
     _statusLabel = [self label:@"已就绪" size:15 color:OLGreen() weight:UIFontWeightSemibold];
-    [_stack addArrangedSubview:_statusLabel];
-
-    _infoLabel = [self label:@"" size:12 color:[UIColor colorWithWhite:0.62 alpha:1.0] weight:UIFontWeightRegular];
-    [_stack addArrangedSubview:_infoLabel];
-
+    _liveSourceLabel = [self label:@"未选择视频" size:12 color:[UIColor colorWithWhite:0.58 alpha:1.0] weight:UIFontWeightRegular];
     _liveButton = [self button:@"开始直播" color:OLGreen() action:^{
         [self onLiveTapped];
     }];
-    [_stack addArrangedSubview:_liveButton];
+    _liveButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [_stack addArrangedSubview:[self cardWithViews:@[_statusLabel, _liveSourceLabel, _liveButton]
+                                           spacing:10 padding:14]];
 
     OLSettings *st = [OLSettings shared];
-    [_stack addArrangedSubview:[self switchRow:@"画面" value:st.videoEnabled action:^(BOOL on) {
+    [_stack addArrangedSubview:[self sectionTitle:@"画面与音频"]];
+    [_stack addArrangedSubview:[self switchRow:@"画面" note:@"关闭时透传真机摄像头" value:st.videoEnabled action:^(BOOL on) {
         [OLSettings shared].videoEnabled = on;
         [[OLMaterialProcessor shared] applySettingsChange];
         [self refreshDynamic];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"音频" value:st.audioEnabled action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"音频" note:@"素材音轨 / 麦克风输出" value:st.audioEnabled action:^(BOOL on) {
         [OLSettings shared].audioEnabled = on;
         [[OLMaterialProcessor shared] applySettingsChange];
         [self refreshDynamic];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"真实感" value:st.realism action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"真实感" note:@"扰动整体压到 45%，画面更自然" value:st.realism action:^(BOOL on) {
         [OLSettings shared].realism = on;
         [[OLMaterialProcessor shared] applySettingsChange];
         [self refreshDynamic];
     }]];
 
     [_stack addArrangedSubview:[self divider]];
-
-    UIView *row = [self sliderRow:@"素材占比"
+    [_stack addArrangedSubview:[self sectionTitle:@"素材占比"]];
+    UIView *row = [self sliderRow:@"混合比例"
                             value:st.materialRatio
                               min:0.0f
                               max:1.0f
@@ -534,12 +632,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         [self refreshDynamic];
     }];
     [_stack addArrangedSubview:row];
-
-    _footerLabel = [self label:@"结束直播走「结束直播 → 立即结束」，和远程同一条路，会弹一次确认。"
-                         size:11
-                        color:[UIColor colorWithWhite:0.55 alpha:1.0]
-                       weight:UIFontWeightRegular];
-    [_stack addArrangedSubview:_footerLabel];
+    [_stack addArrangedSubview:[self sectionNote:@"100% = 纯素材；调低可与真机画面叠加（需关闭「素材覆盖真机」）。"]];
 }
 
 - (void)onLiveTapped {
@@ -573,6 +666,8 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 #pragma mark - 素材页
 
 - (void)buildMaterialTab {
+    [_stack addArrangedSubview:[self sectionTitle:@"素材来源"]];
+
     UIView *thumbBox = [[UIView alloc] initWithFrame:CGRectZero];
     thumbBox.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
     thumbBox.layer.cornerRadius = 10;
@@ -584,42 +679,117 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _thumbView.clipsToBounds = YES;
     _thumbView.translatesAutoresizingMaskIntoConstraints = NO;
     [thumbBox addSubview:_thumbView];
+    _thumbEmptyLabel = [self label:@"点下方选视频，或展开网络流地址"
+                              size:12
+                             color:[UIColor colorWithWhite:0.45 alpha:1.0]
+                            weight:UIFontWeightRegular];
+    _thumbEmptyLabel.textAlignment = NSTextAlignmentCenter;
+    _thumbEmptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [thumbBox addSubview:_thumbEmptyLabel];
     [NSLayoutConstraint activateConstraints:@[
         [_thumbView.leadingAnchor constraintEqualToAnchor:thumbBox.leadingAnchor],
         [_thumbView.trailingAnchor constraintEqualToAnchor:thumbBox.trailingAnchor],
         [_thumbView.topAnchor constraintEqualToAnchor:thumbBox.topAnchor],
         [_thumbView.bottomAnchor constraintEqualToAnchor:thumbBox.bottomAnchor],
+        [_thumbEmptyLabel.centerXAnchor constraintEqualToAnchor:thumbBox.centerXAnchor],
+        [_thumbEmptyLabel.centerYAnchor constraintEqualToAnchor:thumbBox.centerYAnchor],
     ]];
     [_stack addArrangedSubview:thumbBox];
 
+    // 素材名右侧放次级「取消素材」，不占主按钮排
+    UIButton *clearBtn = [self button:@"取消素材" color:OLRowBG() action:^{ [self clearMaterial]; }];
+    clearBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    [clearBtn setTitleColor:OLRed() forState:UIControlStateNormal];
+    clearBtn.contentEdgeInsets = UIEdgeInsetsMake(6, 6, 6, 6);
+    [clearBtn.widthAnchor constraintEqualToConstant:72.0].active = YES;
     _videoNameLabel = [self label:@"未选择视频" size:14 color:[UIColor whiteColor] weight:UIFontWeightMedium];
-    [_stack addArrangedSubview:_videoNameLabel];
+    UIStackView *nameRow = [[UIStackView alloc] initWithArrangedSubviews:@[_videoNameLabel, clearBtn]];
+    nameRow.axis = UILayoutConstraintAxisHorizontal;
+    nameRow.alignment = UIStackViewAlignmentCenter;
+    nameRow.spacing = 8.0;
+    [_stack addArrangedSubview:nameRow];
 
     _videoMetaLabel = [self label:@"--:-- · -- MB" size:12 color:[UIColor colorWithWhite:0.6 alpha:1.0] weight:UIFontWeightRegular];
     [_stack addArrangedSubview:_videoMetaLabel];
 
-    UIStackView *pickRow = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self button:@"相册视频" color:OLBlue() action:^{ [self presentPhotoPicker]; }],
-        [self button:@"文件选择" color:[UIColor colorWithRed:0.16 green:0.62 blue:0.36 alpha:1.0] action:^{ [self presentFilePicker]; }],
-    ]];
+    UIButton *albumBtn = [self button:@"相册视频" color:OLBlue() action:^{ [self presentPhotoPicker]; }];
+    UIButton *fileBtn = [self button:@"文件选择" color:[UIColor colorWithRed:0.16 green:0.62 blue:0.36 alpha:1.0] action:^{ [self presentFilePicker]; }];
+    albumBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    fileBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    UIStackView *pickRow = [[UIStackView alloc] initWithArrangedSubviews:@[albumBtn, fileBtn]];
     pickRow.axis = UILayoutConstraintAxisHorizontal;
-    pickRow.spacing = 10.0;
+    pickRow.spacing = 8.0;
     pickRow.distribution = UIStackViewDistributionFillEqually;
     [_stack addArrangedSubview:pickRow];
 
-    // 流地址：手机端拉 HLS（RTMP 请在电脑端转 HLS，或 USB 隧道转发过来）
-    [_stack addArrangedSubview:[self button:@"流地址（RTMP→HLS）" color:OLRowBG() action:^{
-        [self promptStreamURL];
-    }]];
+    // 网络流地址：默认折叠成一行，展开后才显示输入框（低频功能不挤占播放控制）
+    _streamToggleBtn = [self button:@"网络流地址 ▸ 粘贴 / 手输" color:OLRowBG() action:^{
+        [self setStreamExpanded:!self->_streamExpanded];
+    }];
+    _streamToggleBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    _streamToggleBtn.contentEdgeInsets = UIEdgeInsetsMake(10, 0, 10, 0);
+    [_stack addArrangedSubview:_streamToggleBtn];
 
-    // 还原（对齐参考面板里的「还原」）
-    [_stack addArrangedSubview:[self button:@"还原画面参数" color:OLRowBG() action:^{
-        [self resetLookSettings];
-    }]];
+    UIView *streamRow = [UIView new];
+    streamRow.backgroundColor = OLRowBG();
+    streamRow.layer.cornerRadius = 10;
+    [streamRow.heightAnchor constraintEqualToConstant:40.0].active = YES;
+    _streamField = [UITextField new];
+    _streamField.placeholder = @"手输或粘贴 http://.../live.m3u8";
+    _streamField.textColor = [UIColor whiteColor];
+    _streamField.font = [UIFont systemFontOfSize:13];
+    _streamField.keyboardType = UIKeyboardTypeURL;
+    _streamField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    _streamField.autocorrectionType = UITextAutocorrectionTypeNo;
+    _streamField.spellCheckingType = UITextSpellCheckingTypeNo;
+    _streamField.returnKeyType = UIReturnKeyGo;
+    _streamField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    _streamField.delegate = self;
+    _streamField.translatesAutoresizingMaskIntoConstraints = NO;
+    [streamRow addSubview:_streamField];
+    [NSLayoutConstraint activateConstraints:@[
+        [_streamField.leadingAnchor constraintEqualToAnchor:streamRow.leadingAnchor constant:10.0],
+        [_streamField.trailingAnchor constraintEqualToAnchor:streamRow.trailingAnchor constant:-10.0],
+        [_streamField.topAnchor constraintEqualToAnchor:streamRow.topAnchor],
+        [_streamField.bottomAnchor constraintEqualToAnchor:streamRow.bottomAnchor],
+    ]];
+
+    UIButton *connBtn = [self button:@"连接" color:OLBlue() action:^{ [self connectStreamFromField]; }];
+    connBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    __weak typeof(self) weakSelf = self;
+    __weak UIButton *weakPasteBtn = nil;
+    UIButton *pasteBtn = [self button:@"粘贴剪贴板" color:OLRowBG() action:^{
+        NSString *clip = [UIPasteboard generalPasteboard].string;
+        if (!clip.length) { [weakSelf toast:@"剪贴板里没有文本"]; return; }
+        NSString *url = [clip stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        weakSelf->_streamField.text = url;
+        UIButton *strongPasteBtn = weakPasteBtn;
+        [strongPasteBtn setTitle:@"已粘贴 ✓" forState:UIControlStateNormal];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [strongPasteBtn setTitle:@"粘贴剪贴板" forState:UIControlStateNormal];
+        });
+    }];
+    weakPasteBtn = pasteBtn;
+    pasteBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    UIStackView *streamBtns = [[UIStackView alloc] initWithArrangedSubviews:@[connBtn, pasteBtn]];
+    streamBtns.axis = UILayoutConstraintAxisHorizontal;
+    streamBtns.spacing = 8.0;
+    streamBtns.distribution = UIStackViewDistributionFillEqually;
+
+    UIStackView *streamExpand = [[UIStackView alloc] initWithArrangedSubviews:@[
+        streamRow, streamBtns,
+        [self sectionNote:@"支持 .m3u8 / http 直链，输完点「连接」或键盘「前往」。"],
+    ]];
+    streamExpand.axis = UILayoutConstraintAxisVertical;
+    streamExpand.spacing = 10.0;
+    streamExpand.hidden = YES;
+    _streamExpandView = streamExpand;
+    [_stack addArrangedSubview:streamExpand];
 
     [_stack addArrangedSubview:[self divider]];
+    [_stack addArrangedSubview:[self sectionTitle:@"播放"]];
 
-    // 播放控制 + 实时进度
     OLMaterialProcessor *proc = [OLMaterialProcessor shared];
     _playButton = [self button:(proc.isPlaying ? @"暂停" : @"播放") color:OLRowBG() action:^{
         [[OLMaterialProcessor shared] togglePlayPause];
@@ -639,32 +809,37 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     [_progressSlider addTarget:self action:@selector(onProgressTouchUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     [_stack addArrangedSubview:_progressSlider];
 
+    [_stack addArrangedSubview:[self divider]];
+    [_stack addArrangedSubview:[self sectionTitle:@"画面与声音"]];
+
     OLSettings *st = [OLSettings shared];
-    [_stack addArrangedSubview:[self switchRow:@"循环播放" value:st.looping action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"循环播放" note:@"播完自动从头开始" value:st.looping action:^(BOOL on) {
         [OLSettings shared].looping = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"镜像" value:st.mirrored action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"镜像" note:@"与前置摄像头方向一致" value:st.mirrored action:^(BOOL on) {
         [OLSettings shared].mirrored = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"素材覆盖真机" value:st.coverRealCamera action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"素材覆盖真机" note:@"完全用素材画面，不混摄像头" value:st.coverRealCamera action:^(BOOL on) {
         [OLSettings shared].coverRealCamera = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"声音替换" value:st.replaceAudio action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"声音替换" note:@"用素材原声顶掉麦克风" value:st.replaceAudio action:^(BOOL on) {
         [OLSettings shared].replaceAudio = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
     // 允许外放音频：默认关，勾选后素材原声才从扬声器播出（让麦克风收回）。
     // 不勾时音频走纯数字注入，扬声器完全无声。applySettingsChange 会即时启停外放。
-    [_stack addArrangedSubview:[self switchRow:@"允许外放音频" value:st.allowSpeaker action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"允许外放音频" note:@"勾选后素材原声从扬声器播出" value:st.allowSpeaker action:^(BOOL on) {
         [OLSettings shared].allowSpeaker = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
 
-    UILabel *rotLabel = [self label:@"旋转" size:14 color:[UIColor whiteColor] weight:UIFontWeightRegular];
-    [_stack addArrangedSubview:rotLabel];
+    [_stack addArrangedSubview:[self divider]];
+    [_stack addArrangedSubview:[self sectionTitle:@"画面变换"]];
+
+    [_stack addArrangedSubview:[self label:@"旋转" size:14 color:[UIColor whiteColor] weight:UIFontWeightRegular]];
     _rotationControl = [self segmentedWithItems:@[@"0°", @"180°"]
                                        selected:(st.rotation == 180 ? 1 : 0)
                                          action:^(NSInteger index) {
@@ -695,8 +870,10 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     OLMaterialProcessor *proc = [OLMaterialProcessor shared];
     if (!proc.hasVideo) {
         _thumbView.image = nil;
+        _thumbEmptyLabel.hidden = NO;
         return;
     }
+    _thumbEmptyLabel.hidden = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         UIImage *image = [proc thumbnailWithSize:CGSizeMake(480, 270)];
@@ -711,49 +888,60 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 #pragma mark - 增强页
 
 - (void)buildEnhanceTab {
-    UILabel *title = [self label:@"画面增强 · 去重模式" size:15 color:[UIColor whiteColor] weight:UIFontWeightSemibold];
-    [_stack addArrangedSubview:title];
-    [_stack addArrangedSubview:[self label:@"全部默认关闭；每一项都直接作用到像素/音频，不是空开关。"
-                                     size:11
-                                    color:[UIColor colorWithWhite:0.58 alpha:1.0]
-                                   weight:UIFontWeightRegular]];
+    [_stack addArrangedSubview:[self sectionTitle:@"自然系"]];
+    [_stack addArrangedSubview:[self sectionNote:@"模拟手持拍摄的轻微不规则；全部默认关闭。"]];
 
     OLSettings *st = [OLSettings shared];
-    [_stack addArrangedSubview:[self switchRow:@"随机虚焦" value:st.randomBlur action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"随机虚焦" note:@"偶尔短暂失焦，像自动对焦" value:st.randomBlur action:^(BOOL on) {
         [OLSettings shared].randomBlur = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"轻微抖动" value:(st.jitterStrength > 0.05f) action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"轻微抖动" note:@"固定强度 0.25；全局强度在「高级」页" value:(st.jitterStrength > 0.05f) action:^(BOOL on) {
         [OLSettings shared].jitterStrength = on ? 0.25f : 0.0f;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"光线漂移" value:st.lightDrift action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"光线漂移" note:@"亮度与色温缓慢起伏" value:st.lightDrift action:^(BOOL on) {
         [OLSettings shared].lightDrift = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"去重扰动" value:st.deWeight action:^(BOOL on) {
-        [OLSettings shared].deWeight = on;
-        [[OLMaterialProcessor shared] applySettingsChange];
-    }]];
-    [_stack addArrangedSubview:[self switchRow:@"帧抖动（重复帧）" value:st.frameJitter action:^(BOOL on) {
-        [OLSettings shared].frameJitter = on;
-        [[OLMaterialProcessor shared] applySettingsChange];
-    }]];
-    [_stack addArrangedSubview:[self switchRow:@"镜头脏点" value:st.lensDust action:^(BOOL on) {
+    [_stack addArrangedSubview:[self switchRow:@"镜头脏点" note:@"画面边缘叠加少量灰尘" value:st.lensDust action:^(BOOL on) {
         [OLSettings shared].lensDust = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
-    [_stack addArrangedSubview:[self switchRow:@"音频噪声" value:st.audioNoise action:^(BOOL on) {
+
+    [_stack addArrangedSubview:[self divider]];
+    [_stack addArrangedSubview:[self sectionTitle:@"去重系"]];
+    [_stack addArrangedSubview:[self sectionNote:@"用于平台重复内容比对，画质会略降。"]];
+    [_stack addArrangedSubview:[self switchRow:@"去重扰动" note:@"像素级微小扰动" value:st.deWeight action:^(BOOL on) {
+        [OLSettings shared].deWeight = on;
+        [[OLMaterialProcessor shared] applySettingsChange];
+    }]];
+    [_stack addArrangedSubview:[self switchRow:@"帧抖动（重复帧）" note:@"偶发重复上一帧" value:st.frameJitter action:^(BOOL on) {
+        [OLSettings shared].frameJitter = on;
+        [[OLMaterialProcessor shared] applySettingsChange];
+    }]];
+
+    [_stack addArrangedSubview:[self divider]];
+    [_stack addArrangedSubview:[self sectionTitle:@"音频"]];
+    [_stack addArrangedSubview:[self switchRow:@"音频噪声" note:@"给素材音轨叠加设备底噪" value:st.audioNoise action:^(BOOL on) {
         [OLSettings shared].audioNoise = on;
         [[OLMaterialProcessor shared] applySettingsChange];
     }]];
+
+    __weak typeof(self) weakSelf = self;
+    UIButton *gotoAdvBtn = [self button:@"去「高级」页调强度与延迟 →" color:OLRowBG() action:^{
+        weakSelf->_tabControl.selectedSegmentIndex = 3;
+        [weakSelf onTabChanged];
+    }];
+    gotoAdvBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    [_stack addArrangedSubview:gotoAdvBtn];
 }
 
 #pragma mark - 高级页
 
 - (void)buildAdvancedTab {
     OLSettings *st = [OLSettings shared];
-    [_stack addArrangedSubview:[self label:@"扰动" size:15 color:[UIColor whiteColor] weight:UIFontWeightSemibold]];
+    [_stack addArrangedSubview:[self sectionTitle:@"强度"]];
 
     UIView *dsRow = [self sliderRow:@"扰动强度"
                               value:st.disturbanceStrength
@@ -768,23 +956,13 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         [[OLMaterialProcessor shared] applySettingsChange];
         [self refreshDynamic];
     }];
-    [_stack addArrangedSubview:dsRow];
-
-    [_stack addArrangedSubview:[self switchRow:@"抖动" value:(st.jitterStrength > 0.05f) action:^(BOOL on) {
-        [OLSettings shared].jitterStrength = on ? 0.25f : 0.0f;
-        [[OLMaterialProcessor shared] applySettingsChange];
-    }]];
-    [_stack addArrangedSubview:[self switchRow:@"去重" value:st.deWeight action:^(BOOL on) {
-        [OLSettings shared].deWeight = on;
-        [[OLMaterialProcessor shared] applySettingsChange];
-    }]];
-    [_stack addArrangedSubview:[self switchRow:@"光照扰动" value:st.lightDrift action:^(BOOL on) {
-        [OLSettings shared].lightDrift = on;
-        [[OLMaterialProcessor shared] applySettingsChange];
-    }]];
+    [_stack addArrangedSubview:[self cardWithViews:@[
+        dsRow,
+        [self sectionNote:@"同时作用于「增强」页各开关；开「真实感」时再乘 0.45。"],
+    ] spacing:8 padding:12]];
 
     [_stack addArrangedSubview:[self divider]];
-
+    [_stack addArrangedSubview:[self sectionTitle:@"音画同步"]];
     UIView *delayRow = [self sliderRow:@"音画延迟目标"
                                  value:(float)st.audioDelayMs
                                    min:0.0f
@@ -800,25 +978,29 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         [[OLMaterialProcessor shared] applySettingsChange];
         [self refreshDynamic];
     }];
-    [_stack addArrangedSubview:delayRow];
+    [_stack addArrangedSubview:[self cardWithViews:@[
+        delayRow,
+        [self sectionNote:@"口型不同步就 ±10ms 微调。"],
+    ] spacing:8 padding:12]];
 
-    [_stack addArrangedSubview:[self button:@"复制诊断" color:OLRowBG() action:^{
+    [_stack addArrangedSubview:[self divider]];
+    [_stack addArrangedSubview:[self sectionTitle:@"诊断"]];
+
+    UIButton *copyBtn = [self button:@"复制诊断" color:OLBlue() action:^{
         [self copyDiagnostics];
-    }]];
+    }];
+    copyBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
 
     // 采集链路实时计数：开播时看这里，就知道推流那条路有没有经过我们
     _capDiagLabel = [self label:@"采集诊断：-"
-                           size:10
-                          color:[UIColor colorWithWhite:0.55 alpha:1.0]
+                           size:11
+                          color:[UIColor colorWithWhite:0.65 alpha:1.0]
                          weight:UIFontWeightRegular];
     _capDiagLabel.numberOfLines = 0;
-    [_stack addArrangedSubview:_capDiagLabel];
-
-    _footerLabel = [self label:@"延迟链：素材解码 → 语音取样点后移 → 采集时间戳对齐。目标值与实际值误差 < 1 个音频回调周期。"
-                         size:11
-                        color:[UIColor colorWithWhite:0.55 alpha:1.0]
-                       weight:UIFontWeightRegular];
-    [_stack addArrangedSubview:_footerLabel];
+    [_stack addArrangedSubview:[self cardWithViews:@[
+        copyBtn, _capDiagLabel,
+        [self sectionNote:@"点「复制诊断」导出完整参数与采集链路信息。"],
+    ] spacing:10 padding:12]];
 }
 
 - (void)copyDiagnostics {
@@ -850,25 +1032,43 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     OLSettings *st = [OLSettings shared];
     OLMaterialProcessor *proc = [OLMaterialProcessor shared];
 
-    // 顶栏指示灯
+    // 顶栏指示灯 + 常驻状态胶囊（所有页签都能看到是否在播）
     UIView *dot = [_header viewWithTag:1001];
     if (dot) dot.backgroundColor = proc.isLive ? OLRed() : OLGreen();
+    if (_headerStatusLabel) {
+        NSString *hs = proc.isLive
+            ? [NSString stringWithFormat:@"直播中 · %.0ffps", proc.renderFPS]
+            : @"待机";
+        if (![_headerStatusLabel.text isEqualToString:hs]) _headerStatusLabel.text = hs;
+        _headerStatusLabel.backgroundColor = proc.isLive
+            ? [UIColor colorWithRed:0.95 green:0.26 blue:0.26 alpha:0.22]
+            : [UIColor colorWithRed:0.20 green:0.80 blue:0.42 alpha:0.22];
+    }
 
     if (_statusLabel) {
-        _statusLabel.text = proc.isLive ? @"直播中" : (proc.hasVideo ? @"已就绪" : @"等待素材");
+        NSString *s = proc.isLive ? @"直播中" : (proc.hasVideo ? @"已就绪" : @"等待素材");
+        if (![_statusLabel.text isEqualToString:s]) _statusLabel.text = s;
         _statusLabel.textColor = proc.isLive ? OLRed() : OLGreen();
+    }
+    if (_liveSourceLabel) {
+        NSString *src = @"当前：未选择视频";
+        if (proc.isStreamMode && proc.videoURL) {
+            src = [NSString stringWithFormat:@"当前：流 %@", proc.videoURL.absoluteString];
+        } else if (proc.videoURL.lastPathComponent) {
+            src = [NSString stringWithFormat:@"当前：%@", proc.videoURL.lastPathComponent];
+        }
+        if (![_liveSourceLabel.text isEqualToString:src]) _liveSourceLabel.text = src;
     }
     if (_liveButton) {
         [_liveButton setTitle:(proc.isLive ? @"结束直播" : @"开始直播") forState:UIControlStateNormal];
         _liveButton.backgroundColor = proc.isLive ? OLRed() : OLGreen();
     }
     if (_infoLabel) {
-        _infoLabel.text = [NSString stringWithFormat:@"画面 %@ · 音频 %@ · 音画 +%ldms · 素材 %d%% · %.1ffps",
+        _infoLabel.text = [NSString stringWithFormat:@"画面 %@ · 音频 %@ · 占比 %d%% · +%ldms",
                            st.videoEnabled ? @"开" : @"关",
                            st.audioEnabled ? @"开" : @"关",
-                           (long)st.audioDelayMs,
                            (int)lroundf(st.materialRatio * 100),
-                           proc.renderFPS];
+                           (long)st.audioDelayMs];
     }
     if (_ratioValueLabel) {
         _ratioValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(st.materialRatio * 100)];
@@ -877,13 +1077,16 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         _ratioSlider.value = st.materialRatio;
     }
 
-    // 素材页
+    // 素材页（仅文本变化时赋值，避免 0.25s 定时刷新造成重绘抖动）
     if (_videoNameLabel) {
-        if (proc.isStreamMode && proc.videoURL) {
-            _videoNameLabel.text = [NSString stringWithFormat:@"流: %@", proc.videoURL.absoluteString];
-        } else {
-            _videoNameLabel.text = proc.videoURL.lastPathComponent ?: @"未选择视频";
-        }
+        NSString *name = (proc.isStreamMode && proc.videoURL)
+            ? [NSString stringWithFormat:@"流: %@", proc.videoURL.absoluteString]
+            : (proc.videoURL.lastPathComponent ?: @"未选择视频");
+        if (![_videoNameLabel.text isEqualToString:name]) _videoNameLabel.text = name;
+    }
+    if (_streamField && !_streamField.isEditing && proc.isStreamMode && proc.videoURL) {
+        NSString *text = proc.videoURL.absoluteString;
+        if (![_streamField.text isEqualToString:text]) _streamField.text = text;
     }
     if (_videoMetaLabel) {
         CMTime dur = proc.duration;
@@ -896,7 +1099,8 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
             [url getResourceValue:&fileSize forKey:NSURLFileSizeKey error:NULL];
             if (fileSize) size = [NSString stringWithFormat:@"%.1f MB", fileSize.doubleValue / 1024.0 / 1024.0];
         }
-        _videoMetaLabel.text = [NSString stringWithFormat:@"%@ · %@", duration, size];
+        NSString *meta = [NSString stringWithFormat:@"%@ · %@", duration, size];
+        if (![_videoMetaLabel.text isEqualToString:meta]) _videoMetaLabel.text = meta;
     }
     if (_playButton) {
         [_playButton setTitle:(proc.isPlaying ? @"暂停" : @"播放") forState:UIControlStateNormal];
@@ -924,7 +1128,8 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         _delayValueLabel.text = [NSString stringWithFormat:@"%ldms", (long)st.audioDelayMs];
     }
     if (_capDiagLabel) {
-        _capDiagLabel.text = [@"采集诊断：" stringByAppendingString:[[OLCaptureBridge shared] diagnostics]];
+        NSString *diag = [@"采集诊断：" stringByAppendingString:[[OLCaptureBridge shared] diagnostics]];
+        if (![_capDiagLabel.text isEqualToString:diag]) _capDiagLabel.text = diag;
     }
 }
 
@@ -938,53 +1143,96 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 
 #pragma mark - 素材选择
 
-// 网络拉流：手机端拉 HLS（电脑端把 RTMP 转 HLS，或 USB 隧道转发过来）
-- (void)promptStreamURL {
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"网络拉流"
-                         message:@"填 HLS 地址（.m3u8）。电脑端一行命令即可把 RTMP 转 HLS：\nffmpeg -i rtmp://... -f hls -hls_time 1 out.m3u8"
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"http://192.168.1.10:8080/live/x.m3u8";
-        tf.keyboardType = UIKeyboardTypeURL;
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-    }];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"连接" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
-        NSString *text = alert.textFields.firstObject.text;
-        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSURL *url = text.length ? [NSURL URLWithString:text] : nil;
-        if (!url) { [weakSelf toast:@"地址无效"]; return; }
-        [[OLMaterialProcessor shared] loadStreamURL:url completion:^(BOOL ok, NSString *info) {
-            if (!ok) [weakSelf toast:info ?: @"连接失败"];
-            [weakSelf refreshDynamic];
-        }];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+#pragma mark - 流地址输入 / 素材清除
+
+- (void)setStreamExpanded:(BOOL)expanded {
+    _streamExpanded = expanded;
+    if (!expanded) {
+        [_streamField resignFirstResponder];
+        [[OLOverlayManager shared] setKeyboardInputActive:NO];
+    }
+    _streamExpandView.hidden = !expanded;
+    [_streamToggleBtn setTitle:(expanded ? @"网络流地址 ▾ 收起" : @"网络流地址 ▸ 粘贴 / 手输")
+                      forState:UIControlStateNormal];
 }
 
-// 还原：把画面相关参数复位（不动素材本身）
-- (void)resetLookSettings {
+// 必须在成为第一响应者之前放开 keyWindow，否则 UITextField 会拒绝弹出键盘
+- (BOOL)textFieldShouldBeginEditing:(UITextField *)textField {
+    _vcKeyboardActive = YES;
+    [[OLOverlayManager shared] setKeyboardInputActive:YES];
+    return YES;
+}
+
+- (void)textFieldDidBeginEditing:(UITextField *)textField {
+    _vcKeyboardActive = YES;
+    [[OLOverlayManager shared] setKeyboardInputActive:YES];
+}
+
+- (void)textFieldDidEndEditing:(UITextField *)textField {
+    _vcKeyboardActive = NO;
+    _keyboardTop = 0;
+    [self layoutCard];
+    [[OLOverlayManager shared] setKeyboardInputActive:NO];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    [self connectStreamFromField];
+    return YES;
+}
+
+// 面板内输入/粘贴的流地址 → 拉流播放
+- (void)connectStreamFromField {
+    [_streamField resignFirstResponder];
+    [[OLOverlayManager shared] setKeyboardInputActive:NO];
+    NSString *text = _streamField.text;
+    text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!text.length) { [self toast:@"请先输入或粘贴流地址"]; return; }
+    if ([text.lowercaseString hasPrefix:@"rtmp://"]) {
+        [self toast:@"RTMP 需先在电脑端转成 HLS（.m3u8）后再连接"];
+        return;
+    }
+    if (![text containsString:@"://"]) text = [@"http://" stringByAppendingString:text];
+    NSURL *url = [NSURL URLWithString:text];
+    if (!url || !url.scheme.length || !url.host.length) { [self toast:@"地址无效，请检查后重试"]; return; }
+    __weak typeof(self) weakSelf = self;
+    [[OLMaterialProcessor shared] loadStreamURL:url completion:^(BOOL ok, NSString *info) {
+        if (!ok) { [weakSelf toast:info ?: @"连接失败"]; return; }
+        [weakSelf setStreamExpanded:NO];   // 连上后自动收起，素材页恢复紧凑
+        [weakSelf refreshDynamic];
+        [weakSelf loadThumbnail];
+        [weakSelf toast:@"已连接流地址"];
+    }];
+}
+
+// 取消已选择的视频/流素材；直播中先确认，避免误点直接断播
+- (void)clearMaterial {
+    if ([OLMaterialProcessor shared].isLive) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"取消素材"
+                             message:@"当前正在直播，取消素材会同时结束直播并切回真机画面，继续？"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"继续直播" style:UIAlertActionStyleCancel handler:nil]];
+        __weak typeof(self) weakSelf = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消并结束"
+                                                 style:UIAlertActionStyleDestructive
+                                               handler:^(UIAlertAction *a) {
+            [weakSelf doClearMaterial];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [self doClearMaterial];
+}
+
+- (void)doClearMaterial {
+    [[OLMaterialProcessor shared] unload];
     OLSettings *st = [OLSettings shared];
-    st.mirrored = YES;
-    st.rotation = 0;
-    st.materialRatio = 1.0f;
-    st.jitterStrength = 0.25f;
-    st.playbackRate = 1.0f;
-    st.randomBlur = NO;
-    st.lightDrift = NO;
-    st.deWeight = NO;
-    st.frameJitter = NO;
-    st.lensDust = NO;
-    st.audioNoise = NO;
-    st.disturbanceStrength = 0.55f;
-    st.audioDelayMs = 40;
-    [[OLMaterialProcessor shared] applySettingsChange];
+    st.videoPath = nil;
+    [st persist];
+    [self loadThumbnail];
     [self refreshDynamic];
-    [self toast:@"画面参数已还原"];
+    [self toast:@"已取消已选素材"];
 }
 
 - (void)presentPhotoPicker {
