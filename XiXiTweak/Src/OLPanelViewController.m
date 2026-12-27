@@ -759,10 +759,12 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     __weak typeof(self) weakSelf = self;
     __weak UIButton *weakPasteBtn = nil;
     UIButton *pasteBtn = [self button:@"粘贴剪贴板" color:OLRowBG() action:^{
+        OLPanelViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
         NSString *clip = [UIPasteboard generalPasteboard].string;
-        if (!clip.length) { [weakSelf toast:@"剪贴板里没有文本"]; return; }
+        if (!clip.length) { [strongSelf toast:@"剪贴板里没有文本"]; return; }
         NSString *url = [clip stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        weakSelf->_streamField.text = url;
+        strongSelf->_streamField.text = url;
         UIButton *strongPasteBtn = weakPasteBtn;
         [strongPasteBtn setTitle:@"已粘贴 ✓" forState:UIControlStateNormal];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
@@ -930,8 +932,10 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
 
     __weak typeof(self) weakSelf = self;
     UIButton *gotoAdvBtn = [self button:@"去「高级」页调强度与延迟 →" color:OLRowBG() action:^{
-        weakSelf->_tabControl.selectedSegmentIndex = 3;
-        [weakSelf onTabChanged];
+        OLPanelViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_tabControl.selectedSegmentIndex = 3;
+        [strongSelf onTabChanged];
     }];
     gotoAdvBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     [_stack addArrangedSubview:gotoAdvBtn];
