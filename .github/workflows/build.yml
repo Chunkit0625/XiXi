@@ -32,6 +32,17 @@ jobs:
           ls "$THEOS/sdks"
           echo "THEOS=$THEOS" >> $GITHUB_ENV
 
+          # Theos 签名步骤需要 ldid；macOS runner 默认没有，补装或放 codesign 垫片
+          echo "== 准备 ldid =="
+          brew install ldid >/dev/null 2>&1 || true
+          if command -v ldid >/dev/null 2>&1; then
+            ln -sf "$(command -v ldid)" "$THEOS/bin/ldid"
+          else
+            printf '%s\n' '#!/bin/bash' 'last=""; for a in "$@"; do last="$a"; done' 'exec /usr/bin/codesign -f -s - "$last"' > "$THEOS/bin/ldid"
+            chmod +x "$THEOS/bin/ldid"
+          fi
+          echo "$THEOS/bin" >> $GITHUB_PATH
+
       - name: 定位工程目录
         id: locate
         run: |
