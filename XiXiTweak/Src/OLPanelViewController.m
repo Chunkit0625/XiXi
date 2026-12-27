@@ -232,6 +232,16 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     [_floatingButton addGestureRecognizer:floatPan];
 }
 
+// 小球位置优先用用户拖过并保存的坐标；没拖过才跟随面板顶边。
+// 避免 layoutCard / 收起面板时把已拖走的小球强行拉回右上角。
+- (CGPoint)ballCenter {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    CGPoint saved = CGPointMake([d doubleForKey:@"xixi.ballX"], [d doubleForKey:@"xixi.ballY"]);
+    if (saved.x > 0 && saved.y > 0) return saved;
+    return CGPointMake(CGRectGetMidX(_card.frame) + _cardWidth / 2 - 26,
+                       CGRectGetMinY(_card.frame) + 26);
+}
+
 - (void)layoutCard {
     CGRect bounds = self.view.bounds;
     CGFloat width = MIN(364.0, bounds.size.width - 20.0);
@@ -286,8 +296,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _scroll.frame = CGRectMake(0, scrollTop, width, visibleHeight - scrollTop);
 
     if (_collapsed) {
-        _floatingButton.center = CGPointMake(CGRectGetMidX(_card.frame) + width / 2 - 26,
-                                             CGRectGetMinY(_card.frame) + 26);
+        _floatingButton.center = [self ballCenter];
     }
 }
 
@@ -328,7 +337,13 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
         [d setDouble:center.x forKey:@"xixi.ballX"];
         [d setDouble:center.y forKey:@"xixi.ballY"];
+        // 同步面板锚点：展开面板时从球体所在位置展开，而不是跳回右上角
+        _cardOrigin = CGPointMake(center.x - _cardWidth / 2 + 26, center.y - 26);
+        [d setDouble:_cardOrigin.x forKey:@"xixi.panelX"];
+        [d setDouble:_cardOrigin.y forKey:@"xixi.panelY"];
         [d synchronize];
+        [self layoutCard];
+        _floatingButton.center = center;
     }
 }
 
@@ -341,8 +356,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
         self->_card.hidden = collapsed;
         self->_floatingButton.hidden = !collapsed;
         if (collapsed) {
-            self->_floatingButton.center = CGPointMake(CGRectGetMidX(self->_card.frame) + self->_cardWidth / 2 - 26,
-                                                       CGRectGetMinY(self->_card.frame) + 26);
+            self->_floatingButton.center = [self ballCenter];
         }
     };
     if (animated) {
@@ -362,8 +376,7 @@ static UIColor *OLRowBG(void) { return [UIColor colorWithWhite:1.0 alpha:0.08]; 
     _card.hidden = _collapsed;
     _floatingButton.hidden = !_collapsed;
     if (_collapsed) {
-        _floatingButton.center = CGPointMake(CGRectGetMidX(_card.frame) + _cardWidth / 2 - 26,
-                                             CGRectGetMinY(_card.frame) + 26);
+        _floatingButton.center = [self ballCenter];
     }
 }
 
